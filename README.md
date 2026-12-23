@@ -36,6 +36,7 @@ No cloud build service, no hardcoded personal paths, and no manual `Setup.iss` e
   * Launches from either PowerShell 5.1 or PowerShell 7.x.
   * Uses file picker dialogs instead of assuming fixed folder paths.
   * Keeps build output readable so you can spot issues before compiling an installer.
+* **Optional Azure Artifact Signing:** Sign the `.ps1` (staged copy or original in place), compiled `.EXE`, Inno Setup installer, and uninstaller in one build using per-user config stored outside your repo.
 
 ---
 
@@ -46,6 +47,20 @@ No cloud build service, no hardcoded personal paths, and no manual `Setup.iss` e
 | **PwshHost Studio (`PwshHost-Studio.ps1`)** | Windows PowerShell 5.1 or PowerShell 7.x | Run the builder GUI from whichever PowerShell host you prefer |
 | **Compiled `.exe` Wrapper Output** | PowerShell 7.x (`pwsh.exe`) **only** | Target machines need PowerShell 7.x installed to run the wrapper |
 | **Installer Generation (Optional)** | Inno Setup (6 or 7) | Only needed if you want to compile `Setup.iss` into a `Setup.exe` |
+
+## Optional Code Signing (Azure Artifact Signing)
+
+Code signing is **off by default** and contains no hardcoded account settings. When enabled, **Build Embedded .EXE** signs and verifies outputs in order—`.ps1`, `.EXE`, uninstaller, and Setup installer—using `signtool.exe` and `Azure.CodeSigning.Dlib.dll`.
+
+### Prerequisites (Only Needed If Signing)
+
+- An **Azure Artifact Signing** account with an active **Public Trust** certificate profile and the **Artifact Signing Certificate Profile Signer** role assigned to your account.
+- **Windows SDK `signtool.exe` (x64)** (any compatible build; SDK `10.0.20348` is skipped automatically).
+- **Artifact Signing Client Tools** and **Azure CLI**:
+  ```powershell
+  winget install -e --id Microsoft.Azure.ArtifactSigningClientTools
+  winget install -e --id Microsoft.AzureCLI
+  az login
 
 ### What It Does Not Do
 * **It does not compile Windows PowerShell 5.1 `.exe` wrappers.** The builder runs on 5.1 or 7.x, but the generated executables strictly target PowerShell 7.x.
