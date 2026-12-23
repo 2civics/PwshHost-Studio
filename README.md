@@ -213,6 +213,15 @@ Commercial Authenticode certificates have gotten expensive and awkward for solo 
 
 ## Release Notes
 
+## v1.1.1 — `.ps1` Authenticode Signing & Verification Fix
+
+### Fixed
+- **Stale signature block stripping:** Fixed the regex in `Invoke-SignScriptInPlace` (which previously looked for `# SIG #` prefixes on signature body lines and failed to match real `# MII...` blocks) so existing and stacked signature blocks are cleanly removed before re-signing.
+- **UTF-8 BOM & CRLF normalization:** Updated `Copy-ScriptAsUtf8Bom` to strictly validate UTF-8/UTF-16 bytes even when a BOM is already present, normalize line endings to Windows `CRLF`, strip any prior signature blocks, and write clean UTF-8 with BOM for both staged and in-place signing.
+
+### Added
+- **Full post-sign `.ps1` verification (`Assert-ScriptSignatureValid`):** After signing (and after overwriting the original file in in-place mode), verifies UTF-8 BOM, single trailing signature block structure, `Get-AuthenticodeSignature` (`Valid` + signer + RFC 3161 timestamp), and `signtool.exe verify /pa /q`, logging verified signer details in the Build Log.
+
 ## What's New in v1.1.0
 
 ### Added

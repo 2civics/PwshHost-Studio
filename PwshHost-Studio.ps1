@@ -1,6 +1,6 @@
-﻿<#PSScriptInfo
+<#PSScriptInfo
 
-.VERSION 1.1.0
+.VERSION 1.1.1
 
 .GUID c746ac52-9bd0-4ae0-9854-fc3ab9918821
 
@@ -17,6 +17,12 @@
 .PROJECTURI https://github.com/2civics/PwshHost-Studio
 
 .RELEASENOTES
+- v1.1.1
+- Fixed PowerShell script (.ps1) Authenticode re-signing where stale or stacked `# SIG #` blocks were not stripped, causing updated scripts to report `NotSigned` despite containing a signature block.
+- Updated script staging (`Copy-ScriptAsUtf8Bom`) to strictly validate UTF-8/UTF-16 encoding, normalize line endings to Windows CRLF, strip all trailing signature blocks, and output clean UTF-8 with BOM before signing.
+- Added post-sign script verification (`Assert-ScriptSignatureValid`) checking UTF-8 BOM integrity, single trailing signature block structure, `Get-AuthenticodeSignature` (`Valid` + RFC 3161 timestamp), and `signtool.exe verify /pa /q`.
+- Re-verifies the final in-place source `.ps1` file after replacing it from the temp file and logs verified signer details for both in-place and staged `.ps1` builds.
+
 - v1.1.0
 - Added optional Authenticode code signing via Azure Artifact Signing (signtool.exe + Azure.CodeSigning.Dlib.dll), configurable for any user with no hardcoded account info.
 - Saves signing settings per user at %LOCALAPPDATA%\PwshHostStudio\signing-config.json so personal Azure details stay out of Git repos.
@@ -2655,21 +2661,108 @@ function Copy-ScriptAsUtf8Bom {
     if ($destDir -and -not (Test-Path -LiteralPath $destDir -PathType Container)) {
         New-Item -ItemType Directory -Path $destDir -Force | Out-Null
     }
+
     $bytes = [System.IO.File]::ReadAllBytes($resolvedSrc)
-    $hasUtf8Bom  = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-    $hasUtf16Bom = ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)))
-    if ($hasUtf8Bom -or $hasUtf16Bom) {
-        [System.IO.File]::Copy($resolvedSrc, $DestinationPath, $true)
-        return
+    $hasUtf8Bom    = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $hasUtf16LeBom = ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE)
+    $hasUtf16BeBom = ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)
+
+    $text = $null
+    if ($hasUtf16LeBom) {
+        $utf16Le = New-Object System.Text.UnicodeEncoding($false, $true, $true)
+        try {
+            $text = $utf16Le.GetString($bytes, 2, $bytes.Length - 2)
+        }
+        catch [System.Text.DecoderFallbackException] {
+            throw "Source script contains invalid UTF-16 LE bytes: $resolvedSrc"
+        }
     }
+    elseif ($hasUtf16BeBom) {
+        $utf16Be = New-Object System.Text.UnicodeEncoding($true, $true, $true)
+        try {
+            $text = $utf16Be.GetString($bytes, 2, $bytes.Length - 2)
+        }
+        catch [System.Text.DecoderFallbackException] {
+            throw "Source script contains invalid UTF-16 BE bytes: $resolvedSrc"
+        }
+    }
+    else {
+        $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+        $offset = if ($hasUtf8Bom) { 3 } else { 0 }
+        try {
+            $text = $utf8Strict.GetString($bytes, $offset, $bytes.Length - $offset)
+        }
+        catch [System.Text.DecoderFallbackException] {
+            $kind = if ($hasUtf8Bom) { 'UTF-8 with BOM (malformed UTF-8 bytes)' } else { 'UTF-8 (no BOM)' }
+            throw "Source script is not valid $($kind): $resolvedSrc. Convert/repair its encoding to valid UTF-8 with BOM before signing."
+        }
+    }
+
+    # Normalize to Windows CRLF so pwrshsip.dll hashes and parses the signature block consistently
+    $text = $text -replace "`r`n|`r|`n", "`r`n"
+
+    # Strip all prior trailing Authenticode signature blocks (including stacked blocks from prior runs)
+    $sigBlockPattern = '(?s)(?:\r\n|^)# SIG # Begin signature block[ \t]*\r\n(?:#[^\r\n]*\r\n)*?# SIG # End signature block[ \t]*(?:\r\n)*\z'
+    while ([regex]::IsMatch($text, $sigBlockPattern)) {
+        $text = [regex]::Replace($text, $sigBlockPattern, '')
+    }
+
+    if ($text.Length -gt 0 -and -not $text.EndsWith("`r`n")) {
+        $text += "`r`n"
+    }
+
+    [System.IO.File]::WriteAllText($DestinationPath, $text, $script:Utf8WithBom)
+}
+
+function Assert-ScriptSignatureValid {
+    param(
+        [Parameter(Mandatory)][string]$FilePath
+    )
+    $resolved = (Resolve-Path -LiteralPath $FilePath).Path
+
+    $rawBytes = [System.IO.File]::ReadAllBytes($resolved)
+    $hasUtf8Bom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+    if (-not $hasUtf8Bom) {
+        throw "Signed script verification failed for $resolved (missing UTF-8 BOM)."
+    }
+
     $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
     try {
-        $text = $utf8Strict.GetString($bytes)
+        $rawText = $utf8Strict.GetString($rawBytes, 3, $rawBytes.Length - 3)
     }
     catch [System.Text.DecoderFallbackException] {
-        throw "Source script is not valid UTF-8 (no BOM): $resolvedSrc. Convert its encoding to UTF-8 with BOM before signing."
+        throw "Signed script verification failed for $resolved (contains invalid UTF-8 bytes)."
     }
-    [System.IO.File]::WriteAllText($DestinationPath, $text, $script:Utf8WithBom)
+
+    $trailingSigPattern = '(?s)(?:\r\n|^)# SIG # Begin signature block[ \t]*\r\n(?:#(?! SIG # Begin signature block)[^\r\n]*\r\n)+?# SIG # End signature block[ \t]*(?:\r\n)*\z'
+    if (-not [regex]::IsMatch($rawText, $trailingSigPattern)) {
+        throw "Signed script verification failed for $resolved (missing or malformed trailing Authenticode signature block)."
+    }
+
+    $sig = Get-AuthenticodeSignature -LiteralPath $resolved
+    if ($null -eq $sig -or $sig.Status -ne 'Valid') {
+        $statusVal = if ($sig) { $sig.Status } else { 'Null' }
+        $statusMsg = if ($sig -and $sig.StatusMessage) { " - $($sig.StatusMessage.Trim())" } else { '' }
+        throw "Script signature verification failed for $resolved (Status: $statusVal$statusMsg)."
+    }
+    if ($null -eq $sig.SignerCertificate) {
+        throw "Script signature verification failed for $resolved (missing SignerCertificate)."
+    }
+    if ($null -eq $sig.TimeStamperCertificate) {
+        throw "Script signature verification failed for $resolved (Status: $($sig.Status), Timestamped: False)."
+    }
+
+    if ($script:SignToolExe) {
+        $verRes = Invoke-NativeTool -FilePath $script:SignToolExe -Arguments "verify /pa /q `"$resolved`"" -WorkingDirectory (Split-Path -Parent $resolved)
+        if ($verRes.ExitCode -ne 0) {
+            $msg = "signtool verify /pa failed (exit $($verRes.ExitCode)) on $resolved"
+            if ($verRes.StdOut) { $msg += "`r`n" + $verRes.StdOut.Trim() }
+            if ($verRes.StdErr) { $msg += "`r`n" + $verRes.StdErr.Trim() }
+            throw $msg
+        }
+    }
+
+    return $sig
 }
 
 function Invoke-SignScriptInPlace {
@@ -2690,28 +2783,13 @@ function Invoke-SignScriptInPlace {
     try {
         Copy-ScriptAsUtf8Bom -SourcePath $resolvedSrc -DestinationPath $tempPs1
 
-        # Strip any prior trailing Authenticode signature block so re-signing after edits stays clean
-        $sr = New-Object System.IO.StreamReader($tempPs1, [System.Text.Encoding]::UTF8, $true)
-        try {
-            $content = $sr.ReadToEnd()
-            $detectedEnc = $sr.CurrentEncoding
-        }
-        finally {
-            $sr.Dispose()
-        }
-
-        $sigBlockPattern = '(?s)\r?\n# SIG # Begin signature block\r?\n(?:# SIG #[^\r\n]*\r?\n)*# SIG # End signature block[ \t]*(?:\r?\n)*\z'
-        if ([regex]::IsMatch($content, $sigBlockPattern)) {
-            $stripped = [regex]::Replace($content, $sigBlockPattern, '')
-            $nlMatch = if ($stripped.Contains("`r`n")) { "`r`n" } else { "`n" }
-            if (-not $stripped.EndsWith("`n")) { $stripped += $nlMatch }
-            [System.IO.File]::WriteAllText($tempPs1, $stripped, $detectedEnc)
-        }
-
         Invoke-ArtifactSign -FilePath $tempPs1 -MetadataPath $MetadataPath -TimestampUrl $TimestampUrl
 
-        # Overwrite the original only after signing and timestamp verification succeeded
+        # Overwrite the original only after temp signing and verification succeeded
         [System.IO.File]::Copy($tempPs1, $resolvedSrc, $true)
+
+        # Re-verify the final in-place file on disk
+        return (Assert-ScriptSignatureValid -FilePath $resolvedSrc)
     }
     finally {
         if (Test-Path -LiteralPath $tempPs1 -PathType Leaf) {
@@ -2779,10 +2857,7 @@ function Invoke-ArtifactSign {
     }
 
     if ($isScript) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $resolved
-        if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate) {
-            throw "Script signature verification failed for $resolved (Status: $($sig.Status), Timestamped: $($null -ne $sig.TimeStamperCertificate))"
-        }
+        [void](Assert-ScriptSignatureValid -FilePath $resolved)
     }
     else {
         $verRes = Invoke-NativeTool -FilePath $script:SignToolExe -Arguments "verify /pa /q `"$resolved`"" -WorkingDirectory (Split-Path -Parent $resolved)
@@ -2905,6 +2980,7 @@ function Invoke-BuildEmbeddedExe {
 
     # 0. Sign the source .ps1 in its original folder FIRST (before embedding or generating Setup.iss)
     $sourcePs1WasSignedInPlace = $false
+    $sourcePs1Sig = $null
     if ($Compile -and $signPs1InPlace) {
         if (-not $script:CscExe) {
             Write-Log ''
@@ -2914,7 +2990,7 @@ function Invoke-BuildEmbeddedExe {
         }
         Write-Log "Signing source .ps1 in place: $ps1Path ..."
         try {
-            Invoke-SignScriptInPlace -ScriptPath $ps1Path -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl
+            $sourcePs1Sig = Invoke-SignScriptInPlace -ScriptPath $ps1Path -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl
             $sourcePs1WasSignedInPlace = $true
         }
         catch {
@@ -3150,8 +3226,11 @@ finally {
 
     $txtLog.Clear()
     Write-Log "Source files written to: $sourceDir"
-    $ps1SignNote = if ($sourcePs1WasSignedInPlace) { ' [SIGNED IN PLACE FIRST]' } else { '' }
+    $ps1SignNote = if ($sourcePs1WasSignedInPlace) { ' [SIGNED & VERIFIED IN PLACE]' } else { '' }
     Write-Log "  Script     : $ps1Path$ps1SignNote ($rawKb KB raw -> $gzKb KB embedded app.ps1.gz$(if ($genIss -and $includePs1InSetup) { ' + copied to {app} by Setup' }))"
+    if ($sourcePs1Sig) {
+        Write-Log "  Script Sig : $($sourcePs1Sig.Status) | $($sourcePs1Sig.SignerCertificate.Subject)"
+    }
     Write-Log "  Target EXE : $outExePath"
     Write-Log "  Mode       : $(if ($hideConsole) { 'GUI (WinExe, -WindowStyle Hidden -STA)' } else { 'Console (Exe, waits for exit code)' })"
     Write-Log "  Manifest   : $execLevel  |  Version: $verDetail"
@@ -3204,7 +3283,8 @@ finally {
         try {
             Copy-ScriptAsUtf8Bom -SourcePath $ps1Path -DestinationPath $signedPs1Path
             Invoke-ArtifactSign -FilePath $signedPs1Path -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl
-            Write-Log "SUCCESS: Signed and verified script: $signedPs1Path"
+            $stagedSig = Assert-ScriptSignatureValid -FilePath $signedPs1Path
+            Write-Log "SUCCESS: Signed and verified script: $signedPs1Path ($($stagedSig.Status) | $($stagedSig.SignerCertificate.Subject))"
         }
         catch {
             Write-Log "[Error] SCRIPT SIGNING FAILED: $($_.Exception.Message)"
@@ -3639,10 +3719,10 @@ $window.Add_ContentRendered({
 
 
 # SIG # Begin signature block
-# MII9GQYJKoZIhvcNAQcCoII9CjCCPQYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MII9HAYJKoZIhvcNAQcCoII9DTCCPQkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBOvR5ng5TGrAaU
-# 5arWKjbceFa9zuFfQmL2eerYGV/ePKCCId4wggXMMIIDtKADAgECAhBUmNLR1FsZ
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA1ye8VvQ7PYnWk
+# w9feGP6NKrpdDPIIOYZZ5gQaYFPUpaCCId4wggXMMIIDtKADAgECAhBUmNLR1FsZ
 # lUgTecgRwIeZMA0GCSqGSIb3DQEBDAUAMHcxCzAJBgNVBAYTAlVTMR4wHAYDVQQK
 # ExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xSDBGBgNVBAMTP01pY3Jvc29mdCBJZGVu
 # dGl0eSBWZXJpZmljYXRpb24gUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkgMjAy
@@ -3823,24 +3903,24 @@ $window.Add_ContentRendered({
 # INK2BoE2UfMwxCCX3mccFgx6UsQeRSdVVVNSyALQe6PT12418xon2iDGE81OGCre
 # LzDcMAZnrUAx4XQLUz6ZTl65yPUiOh3k7Yww94lDf+8oG2oZmDh5O1Qe38E+M3vh
 # KwmzIeoB1dVLlz4i3IpaDcR+iuGjH2TdaC1ZOmBXiCRKJLj4DT2uhJ04ji+tHD6n
-# 58vhavFIrmcxghqRMIIajQIBATBxMFoxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVN
+# 58vhavFIrmcxghqUMIIakAIBATBxMFoxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVN
 # aWNyb3NvZnQgQ29ycG9yYXRpb24xKzApBgNVBAMTIk1pY3Jvc29mdCBJRCBWZXJp
 # ZmllZCBDUyBFT0MgQ0EgMDMCEzMADlCgHMDpGqhTOBMAAAAOUKAwDQYJYIZIAWUD
 # BAIBBQCgXjAQBgorBgEEAYI3AgEMMQIwADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGC
-# NwIBBDAvBgkqhkiG9w0BCQQxIgQg3RO0nH0H0hfXMFmhbaiMgSVc8zxFnCr56J8k
-# mj4ZVpgwDQYJKoZIhvcNAQEBBQAEggGANV0XHAKkvn3yMjCyLM1B+mfOy0kDnpsW
-# hUZ1J3UM1d95j/m0nWeYWoLlC6Kq8Epn70H4SB1H34YtOyqmRx9+RejGSGTJRD7x
-# 7puZzz4QqL78kDKWxyo1MuxpfG1l9ckdsA1fyMB/vlvHRIqHkF9pDYgw5k31wcKf
-# GIyULyKXFLFsNfKDXdjsd5MFJN8K+DkQqZJhbUCkyAQoRBMv/ZvLk09MIpH/YEGP
-# 37rkFrZeUGBkSxlDXKuy941u3p5geO2bP1e6ylKN71Y8k5UdY/U67WfKqOTXT6jJ
-# eoAThQ0bWO/cAtcASeM6MePbT7TfocsWL/4DeYEdq5Y15JGj3tFNroCdTqEHUr6K
-# cU8ZQftLGzNiYY0C4mqXdGmypbH+O6X1t6yNiqnyb/e5l04Z3wnmsm4A++mPV1hX
-# 3dRbTdhid+QbyiVXQ0Iauy/61IY2CuTJ3caRL02oc03zI/1b98KNiKnVTlUi4in7
-# SjBoHCCwlOLnIQHjWGyiddVKH/3QjbgGoYIYETCCGA0GCisGAQQBgjcDAwExghf9
-# MIIX+QYJKoZIhvcNAQcCoIIX6jCCF+YCAQMxDzANBglghkgBZQMEAgEFADCCAWIG
+# NwIBBDAvBgkqhkiG9w0BCQQxIgQgTaCVP9KJaceoH0yTXMshNEcqpUunw+SE9pEu
+# fSA99HUwDQYJKoZIhvcNAQEBBQAEggGAJw2X1VVuhBIqRCPle6pV80/ZkjLPgyQY
+# JvGsrlRlx1+RdAuwh5C6uC1bFgCgIQpLQROA04qoJGvYbpzbHy+mQ3/TT5DGcSW6
+# Ni0weO0IORSmbR+bfAUBEHlEP2jNtOB2Ui+eF6c+y+itJync1EkgX9F4ugcmOL2Z
+# qjcd3vYldJ2hK3f/yGjXPHWr9qS2WpvIymnrz1YAzXUH7DQd8q19mgQ1triWRmah
+# KcrfmX+intaScdzC0HXy0t5JjyJf7XhShSAOl+X2UMLdIcSkLXld+3UO31neEAEo
+# pJsZJZHuTiNcZdJXSzcgPJ1cYWyHhuUoyYrOjLu0NfnaMb7ITuXBIvBSf6AcuwK/
+# a1s0gEHI2gPVRbVaQN7kDp5rzEjz4BfUc2CIsb9sR6UosxLeR5vF4r6DlgNrwW1A
+# svc0h8yF5VakckEhwhCmrfnEuFC7hISkwcX9C3mKVUQ69Mz5dNfu78QMBx0lCl6H
+# dg2Xs0sXwwDxjQXdlj3f521FmW+8hinqoYIYFDCCGBAGCisGAQQBgjcDAwExghgA
+# MIIX/AYJKoZIhvcNAQcCoIIX7TCCF+kCAQMxDzANBglghkgBZQMEAgEFADCCAWIG
 # CyqGSIb3DQEJEAEEoIIBUQSCAU0wggFJAgEBBgorBgEEAYRZCgMBMDEwDQYJYIZI
-# AWUDBAIBBQAEIJgGLBLzN9icldGY/2nAMlI4nhVJZyzmZEsVadeOuMVBAgZrKmKF
-# 7DoYEzIwMjYxMjIzMDIxNDE5LjAzMVowBIACAfSggeGkgd4wgdsxCzAJBgNVBAYT
+# AWUDBAIBBQAEIBY04owfX6p2fT9zXfb5pO59iEO45NGu2B1nyNeWgEtWAgZrKmKI
+# gI4YEzIwMjYxMjIzMTE1ODQ3LjM1OFowBIACAfSggeGkgd4wgdsxCzAJBgNVBAYT
 # AlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMRAwDgYDVQQHEwdSZWRtb25kMR4wHAYD
 # VQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xJTAjBgNVBAsTHE1pY3Jvc29mdCBB
 # bWVyaWNhIE9wZXJhdGlvbnMxJzAlBgNVBAsTHm5TaGllbGQgVFNTIEVTTjpBNTAw
@@ -3926,17 +4006,17 @@ $window.Add_ContentRendered({
 # lzS0nFHRKxhN54OX1N/bNwZxwbSHLoX7Y+VSdWEfp/wrnbUofI5Kyhage4gZOMZX
 # t33cxxVFGBrTkqpNuxNrAYWv9thMfdSEQvGVelAgLyedMjQkV/e8UD/la7N58dWd
 # zcNlXFbfNRe/Fhzsf4SrW1IllyFuXI2GsZyXY1KHhCnAGk8p4td4JIuDIVtq6RoB
-# XhAl0gAWMYIHQzCCBz8CAQEweDBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWlj
+# XhAl0gAWMYIHRjCCB0ICAQEweDBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWlj
 # cm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJT
 # QSBUaW1lc3RhbXBpbmcgQ0EgMjAyMAITMwAAAGByBiSKSgW42QAAAAAAYDANBglg
-# hkgBZQMEAgEFAKCCBJwwEQYLKoZIhvcNAQkQAg8xAgUAMBoGCSqGSIb3DQEJAzEN
-# BgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDIxNDE5WjAvBgkq
-# hkiG9w0BCQQxIgQgExKOMQ3AabjxuN9CliUIdrivoqNfddhEBd2WVJ4voFowgbkG
+# hkgBZQMEAgEFAKCCBJ8wEQYLKoZIhvcNAQkQAg8xAgUAMBoGCSqGSIb3DQEJAzEN
+# BgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMTE1ODQ3WjAvBgkq
+# hkiG9w0BCQQxIgQgFc3l+x3o/++qZt8SwmRahBUi2RStQ83X9jc4jN1PQpEwgbkG
 # CyqGSIb3DQEJEAIvMYGpMIGmMIGjMIGgBCA3y4y58L0ueLrSqjysZnGJR+zq52tM
 # XNNfTKV6UrYCszB8MGWkYzBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWljcm9z
 # b2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJTQSBU
-# aW1lc3RhbXBpbmcgQ0EgMjAyMAITMwAAAGByBiSKSgW42QAAAAAAYDCCA14GCyqG
-# SIb3DQEJEAISMYIDTTCCA0mhggNFMIIDQTCCAikCAQEwggEJoYHhpIHeMIHbMQsw
+# aW1lc3RhbXBpbmcgQ0EgMjAyMAITMwAAAGByBiSKSgW42QAAAAAAYDCCA2EGCyqG
+# SIb3DQEJEAISMYIDUDCCA0yhggNIMIIDRDCCAiwCAQEwggEJoYHhpIHeMIHbMQsw
 # CQYDVQQGEwJVUzETMBEGA1UECBMKV2FzaGluZ3RvbjEQMA4GA1UEBxMHUmVkbW9u
 # ZDEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMSUwIwYDVQQLExxNaWNy
 # b3NvZnQgQW1lcmljYSBPcGVyYXRpb25zMScwJQYDVQQLEx5uU2hpZWxkIFRTUyBF
@@ -3944,25 +4024,26 @@ $window.Add_ContentRendered({
 # IFRpbWUgU3RhbXBpbmcgQXV0aG9yaXR5oiMKAQEwBwYFKw4DAhoDFQCXvzPIwr1J
 # ZPPiLWOtCVFio3VCN6BnMGWkYzBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWlj
 # cm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJT
-# QSBUaW1lc3RhbXBpbmcgQ0EgMjAyMDANBgkqhkiG9w0BAQsFAAIFAO7VicYwIhgP
-# MjAyNjEyMjIyMzQ0MDZaGA8yMDI2MTIyMzIzNDQwNlowdDA6BgorBgEEAYRZCgQB
-# MSwwKjAKAgUA7tWJxgIBADAHAgEAAgIEKzAHAgEAAgITETAKAgUA7tbbRgIBADA2
-# BgorBgEEAYRZCgQCMSgwJjAMBgorBgEEAYRZCgMCoAowCAIBAAIDB6EgoQowCAIB
-# AAIDAYagMA0GCSqGSIb3DQEBCwUAA4IBAQBBhvQvIkWROSqcyPJhtTKlVi8cNLEd
-# mGMyq4aFznUcxymLKNtvPwPGfEW4j8FSyR4fq8FDJnxS11P33BSI8l1M9aY/lWpE
-# hzlLmiJ2/f6NfDlcdh+BvNAwCEKP0fsjz7xV8g96FNWQ5a8NMiHvND66TeC5PDn0
-# XuyJHdTnMSCsWnlkcPU5+HTZtt1K2IeyIJ/REdACTHc7pWoATiMGBAKOKz6Y1R7z
-# NfFWy5gca3OqEeWBLCjlhdKjwpEMDNEg2ky7yEgt5tAvvNHvIr50ueQG/AVLrt80
-# yFvRRQF+oFkBQbAgPO+W1+qS5Tfmg9+UE+1OdRgYuDF2dfSEaVpjv1DIMA0GCSqG
-# SIb3DQEBAQUABIICAECi/6VeHs4IT62gGEFuZSFy1X/7zR+XB+WBPod5i9wrlVS7
-# 5nBPykSeCUXTM/DrABbkl4adl4srTfVX1mKErTv/U4ZmOXSbz/xuvwZa2M7qVLs0
-# Uz6wHtAdcMRNLO0fyM46fsRPPUM4ltw5gFD+cBmknKbE6SjN05XPDrCN1mKRl3uD
-# kbVv4d1L34u4DkQmpZbHxkn3QHHyhYC9+F19Q7EEbeKkWJgV7T3aradvgO5yJYBc
-# 9v5dz980HOmqNqjttbywShfnjptfbDX3Y4lkAYcYZ2vsXAPzs1M3R4Bd8VCMkc67
-# M6CVLdC//sK7CRu5eb9+QQIC9wJ93lZeKLEJiNTsia8RcVf1wv5QTXYcJi/LVYoZ
-# 7OfDY2N35UWxkqaPY3u+aHXehuVKetPprh3aXDyLAXU2sBGm/txYNSk3s/28gWs8
-# 6Q/i6PK29j9PHf8EC9AXf/8LWbAl6mW5utLw5Y91uDDm8Oj1t2nP3yiIxDg1s9rM
-# TbPyaWWWyh42YR7uPDfOkGKenguHCTJa5NZbuhZ/VvVXolqXIWO57gEoFb+S04e/
-# rGLt0oBNU4jqflrSuvyH0CMRZWTVLbaVvutrO/nQRKmcUcL9VLHS0o0BzitzqNSj
-# ++lzHVRidZ+uWd4V1B/HS+qwLocrwugzRaBdgjnwVq5TZqeFb/hnFAXbZumV
+# QSBUaW1lc3RhbXBpbmcgQ0EgMjAyMDANBgkqhkiG9w0BAQsFAAIFAO7WMoYwIhgP
+# MjAyNjEyMjMxMTQ0MDZaGA8yMDI2MTIyNDExNDQwNlowdzA9BgorBgEEAYRZCgQB
+# MS8wLTAKAgUA7tYyhgIBADAKAgEAAgIm9gIB/zAHAgEAAgISOjAKAgUA7teEBgIB
+# ADA2BgorBgEEAYRZCgQCMSgwJjAMBgorBgEEAYRZCgMCoAowCAIBAAIDB6EgoQow
+# CAIBAAIDAYagMA0GCSqGSIb3DQEBCwUAA4IBAQBOL5IYP3OnoyZ2sBHiSfdp/VSx
+# hoS7ZAt/4CwQ8IHjadpXw7BM7K3tfNvuYZE5Nk7XX/BOpB95FCocnPHF2o0eXLED
+# lbX4hb4/gRKBTeC6Rm/V5tlPEa5D0D208ruDMENgiZDPq13My+YW904fJ3atGXge
+# zxd5G6Li5VF7bU9mAlOZxFQCxuW9YssxmZOAaoqmgBhP7omz/Ktg96pv8nLbLoVj
+# Tn4uC1FUxgSj90fHUX66VVAeY7JWfYUQXsK6ox3/3nD/k2koO0AO2oZl9BnLwZFB
+# YU4UbM6cXDdgQqDfQWsVZZDno0EcnNg4flp0x47ZeUGFHxbozB4Tny9kkHlyMA0G
+# CSqGSIb3DQEBAQUABIICAEf5wxgM/lgwOzNfVc730gIhn8qCVIl4wzTwDwVPL+4B
+# drBXE3DV6NXPIpdacK7//KjzT22cqoK/AUUXF2XX9auc8cSMA90J9Rtchx04s0QT
+# tdlt1b/8sOidcPF/x6Ms3jukeE+2hYzNoafjkmYWK/e4wPbrqFuaE8JmUn0J+5Iv
+# plrRsnj5B7PgfWHwOtBxud8qIe9cLQRfOyOWevQGbtKKeZI/n66FyJcpD9RCC5a9
+# BX0nd/T3/9iL+4UjjRpcsi5tZxw+5Q7qmGw3xAcMuKC/cMedcjOMQ0UZ5R9khVMK
+# IQPeoJ0jS+DhPTSzAYy1AaSEpmH5maGYT19ByihvGrhNjYUXZ7roQITec3xFMxI4
+# xrVk04IrCWLp/ipBrHgqmQ1zpHk63boPa4a6JA7YyPYNhBauuR3/BgmrEGRMFpVO
+# D6BTJr4UUXQsx/MT9Am8xamy5VOhLMXCBohlbjNE8LAietpcBaELctCCJ149k2pl
+# o0ZnRqeV19cFzMJj1rurveewf1sXHKhsTOymsXte4ADutpXkU91W5NTuByghfz0X
+# Z33A8YjTKNs2mN1NY3soYcrOQ9YxE27RLjg5qAigmAIi5X4ZTT3exEymFDepaRi2
+# s8Ufx2Vf6/aJBwREDICtSuQez1FhhFNSdwoV+DH591wJSV0GChS1r5gP66euAJZx
 # SIG # End signature block
+
