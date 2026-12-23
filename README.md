@@ -213,7 +213,7 @@ Commercial Authenticode certificates have gotten expensive and awkward for solo 
 
 ## Release Notes
 
-## v1.1.1 — `.ps1` Authenticode Signing & Verification Fix
+## v1.1.2 — `.ps1` Authenticode Signing & Verification Fix
 
 ### Fixed
 - **Stale signature block stripping:** Fixed the regex in `Invoke-SignScriptInPlace` (which previously looked for `# SIG #` prefixes on signature body lines and failed to match real `# MII...` blocks) so existing and stacked signature blocks are cleanly removed before re-signing.
