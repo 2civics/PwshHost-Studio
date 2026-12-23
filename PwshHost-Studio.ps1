@@ -1,6 +1,6 @@
-<#PSScriptInfo
+﻿<#PSScriptInfo
 
-.VERSION 1.0.0
+.VERSION 1.1.0
 
 .GUID c746ac52-9bd0-4ae0-9854-fc3ab9918821
 
@@ -17,7 +17,18 @@
 .PROJECTURI https://github.com/2civics/PwshHost-Studio
 
 .RELEASENOTES
+- v1.1.0
+- Added optional Authenticode code signing via Azure Artifact Signing (signtool.exe + Azure.CodeSigning.Dlib.dll), configurable for any user with no hardcoded account info.
+- Saves signing settings per user at %LOCALAPPDATA%\PwshHostStudio\signing-config.json so personal Azure details stay out of Git repos.
+- Supports entering Endpoint URI, Account Name, and Certificate Profile Name inline (writes metadata.generated.json with an option to restrict auth to Azure CLI) or browsing to an existing metadata.json file.
+- Signs outputs in sequence during Build Embedded .EXE: .ps1 (UTF-8 with BOM), compiled .EXE (with /d and optional /du), and Inno Setup installer plus uninstaller (SignedUninstaller=yes via /Sazsign), verifying each signature and RFC 3161 timestamp.
+- Defaults to signing a staged .ps1 copy in app\; adds an optional setting to sign the original source .ps1 in place first via a verified temp file (strips stale trailing # SIG # blocks before re-signing and only replaces the original after verification passes).
+- Auto-fills Project URL (/du) from each script's #PSScriptInfo .PROJECTURI instead of saving one static URL globally, while preserving manual per-script edits.
+- Auto-detects x64 signtool.exe (skipping SDK 10.0.20348), Azure.CodeSigning.Dlib.dll, and Azure CLI, with manual path overrides, a Check Signing Tools button, and a header status badge.
+- Fixed the Code Signing Settings expander by pinning Save Settings, Clear Saved, and Check Signing Tools outside the scroll area and auto-resizing the window within the active monitor's work area when expanded.
+- Removed the post-install [Run] launch entry from generated per-user Setup.iss files to avoid launch errors when an installer packages a requireAdministrator executable.
 - Initial release of PwshHost Studio (run from PowerShell 5.1 or 7.x to build PowerShell 7.x .exe wrappers).
+- v1.0.0
 - Reads .VERSION verbatim and .GUID from #PSScriptInfo, populating the version box right away with safe fallbacks when either is missing.
 - Keeps AppId consistent across builds so upgrades replace existing installs in place.
 - Carries window and dialog icons through runtime execution so compiled builds do not fall back to the PowerShell icon.
@@ -245,7 +256,7 @@ $themeAssemblyName = [PwshHostStudioFluent.ThemeManager].Assembly.GetName().Name
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ss="clr-namespace:PwshHostStudioFluent;assembly=$themeAssemblyName"
         Title="PwshHost Studio - Embedded PowerShell 7 EXE Builder"
-        Width="880" Height="825" MinWidth="780" MinHeight="720"
+        Width="900" Height="870" MinWidth="800" MinHeight="740"
         WindowStartupLocation="CenterScreen"
         FontFamily="Segoe UI" FontSize="12.5"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
@@ -573,8 +584,15 @@ $themeAssemblyName = [PwshHostStudioFluent.ThemeManager].Assembly.GetName().Name
                     <Border x:Name="brdIsccBadge"
                             Background="{Binding BadgeNeutralBgBrush, Source={StaticResource Theme}}"
                             BorderBrush="{Binding BadgeNeutralBdBrush, Source={StaticResource Theme}}"
-                            BorderThickness="1" CornerRadius="12" Padding="10,3">
+                            BorderThickness="1" CornerRadius="12" Padding="10,3" Margin="0,0,6,0">
                         <TextBlock x:Name="txtIsccBadge" Text="Checking ISCC..." FontSize="11"
+                                   Foreground="{Binding BadgeNeutralFgBrush, Source={StaticResource Theme}}"/>
+                    </Border>
+                    <Border x:Name="brdSignBadge"
+                            Background="{Binding BadgeNeutralBgBrush, Source={StaticResource Theme}}"
+                            BorderBrush="{Binding BadgeNeutralBdBrush, Source={StaticResource Theme}}"
+                            BorderThickness="1" CornerRadius="12" Padding="10,3">
+                        <TextBlock x:Name="txtSignBadge" Text="Signing off" FontSize="11"
                                    Foreground="{Binding BadgeNeutralFgBrush, Source={StaticResource Theme}}"/>
                     </Border>
                 </StackPanel>
@@ -701,6 +719,159 @@ $themeAssemblyName = [PwshHostStudioFluent.ThemeManager].Assembly.GetName().Name
                           Content="Show License Agreement page during setup (LicenseFile) in addition to copying LICENSE to {app}"/>
                 <CheckBox x:Name="chkCompileIss" IsChecked="False"
                           Content="Compile installer\Setup.iss automatically with ISCC.exe (if Inno Setup is installed)"/>
+
+                <Border Height="1" Background="{Binding BorderSubBrush, Source={StaticResource Theme}}" Margin="0,8,0,8"/>
+
+                <DockPanel Margin="0,0,0,4">
+                    <TextBlock DockPanel.Dock="Right" x:Name="txtSignSummary" Text="Off"
+                               FontSize="11.5" VerticalAlignment="Center"
+                               Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="10,0,0,0"/>
+                    <CheckBox x:Name="chkEnableSigning" IsChecked="False"
+                              Content="Enable Authenticode code signing (Azure Artifact Signing)"/>
+                </DockPanel>
+
+                <Expander x:Name="expSigning" IsExpanded="False" Margin="0,4,0,0"
+                          Background="{Binding BgInputBrush, Source={StaticResource Theme}}"
+                          Foreground="{Binding FgMainBrush, Source={StaticResource Theme}}"
+                          BorderBrush="{Binding BorderSubBrush, Source={StaticResource Theme}}"
+                          BorderThickness="1" Padding="8,6">
+                    <Expander.Header>
+                        <TextBlock Text="Code Signing Settings (stored per-user, never inside repo)"
+                                   FontSize="12" FontWeight="SemiBold"
+                                   Foreground="{Binding FgMainBrush, Source={StaticResource Theme}}"/>
+                    </Expander.Header>
+                    <DockPanel Margin="0,6,0,0" LastChildFill="True">
+                        <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                                <Button x:Name="btnSaveSignCfg" Style="{StaticResource DarkBtn}" Content="Save Settings" Margin="0,0,6,0"/>
+                                <Button x:Name="btnResetSignCfg" Style="{StaticResource DarkBtn}" Content="Clear Saved" Margin="0,0,6,0"/>
+                                <Button x:Name="btnCheckSignTools" Style="{StaticResource DarkBtn}" Content="Check Signing Tools"/>
+                            </StackPanel>
+                            <TextBlock x:Name="txtSignCfgPath" FontSize="10.5" VerticalAlignment="Center"
+                                       HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" Margin="10,0,0,0"
+                                       Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}"/>
+                        </DockPanel>
+                        <ScrollViewer x:Name="svSigningFields" VerticalScrollBarVisibility="Auto">
+                            <StackPanel Margin="0,0,6,0">
+                            <WrapPanel Margin="0,0,0,4">
+                                <CheckBox x:Name="chkSignPs1" IsChecked="True" Margin="0,0,16,0"
+                                          Content="Sign .ps1 (UTF-8 BOM)"
+                                          ToolTip="Authenticode-signs the script before building/packing. By default signs a staged copy in app\; enable the option below to sign the original source .ps1 in place."/>
+                                <CheckBox x:Name="chkSignExe" IsChecked="True" Margin="0,0,16,0"
+                                          Content="Sign compiled .EXE"
+                                          ToolTip="Signs the built launcher .exe before Inno Setup packages it."/>
+                                <CheckBox x:Name="chkSignInstaller" IsChecked="True"
+                                          Content="Sign Setup &amp; uninstaller"
+                                          ToolTip="Adds SignTool=azsign and SignedUninstaller=yes to Setup.iss and verifies the compiled installer."/>
+                            </WrapPanel>
+                            <CheckBox x:Name="chkSignPs1InPlace" IsChecked="False" Margin="18,0,0,6"
+                                      Content="Sign source .ps1 in place first (leave original signed before EXE &amp; Setup)"
+                                      ToolTip="Converts to UTF-8 with BOM and signs the original .ps1 in its current folder first (via a verified temp file), then embeds and packs that signed file directly."/>
+
+                            <WrapPanel Margin="0,0,0,6">
+                                <RadioButton x:Name="rbSignInline" Style="{StaticResource ManifestRadio}"
+                                             GroupName="SignMode" IsChecked="True" Margin="0,0,18,0"
+                                             Content="Enter Azure Artifact Signing info"/>
+                                <RadioButton x:Name="rbSignMetaFile" Style="{StaticResource ManifestRadio}"
+                                             GroupName="SignMode"
+                                             Content="Use existing metadata.json file"/>
+                            </WrapPanel>
+
+                            <Grid x:Name="pnlSignInline" Margin="0,0,0,6">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="110"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="95"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Endpoint URI" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="3" x:Name="txtSignEndpoint" Margin="0,0,0,6"
+                                           ToolTip="Exact regional Account URI from Azure Artifact Signing Overview (e.g. https://eus.codesigning.azure.net/)."/>
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Account Name" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="1" Grid.Column="1" x:Name="txtSignAccount" Margin="0,0,12,6"
+                                           ToolTip="Your Azure Artifact Signing account resource name."/>
+
+                                <TextBlock Grid.Row="1" Grid.Column="2" Text="Profile Name" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="1" Grid.Column="3" x:Name="txtSignProfile" Margin="0,0,0,6"
+                                           ToolTip="Your active Public Trust certificate profile name."/>
+
+                                <CheckBox  Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="4" x:Name="chkExcludeUnusedCreds" IsChecked="True"
+                                           Content="Exclude unused Azure credentials (use Azure CLI login only)"
+                                           ToolTip="Writes ExcludeCredentials into the generated metadata JSON so DefaultAzureCredential uses AzureCliCredential without hanging or picking a different cached account."/>
+                            </Grid>
+
+                            <Grid x:Name="pnlSignMetaFile" Visibility="Collapsed" Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="110"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Column="0" Text="metadata.json" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}"/>
+                                <TextBox   Grid.Column="1" x:Name="txtSignMetaPath" Margin="0,0,8,0"
+                                           ToolTip="Path to your own metadata.json containing Endpoint, CodeSigningAccountName, and CertificateProfileName."/>
+                                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                    <Button x:Name="btnBrowseSignMeta" Style="{StaticResource DarkBtn}" Content="Browse..." Width="82" Margin="0,0,6,0"/>
+                                    <Button x:Name="btnClearSignMeta" Style="{StaticResource DarkBtn}" Content="Clear" Width="54"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <Border Height="1" Background="{Binding BorderSubBrush, Source={StaticResource Theme}}" Margin="0,2,0,6"/>
+
+                            <Grid Margin="0,0,0,6">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="110"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Timestamp URL" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" x:Name="txtSignTimestamp"
+                                           Text="http://timestamp.acs.microsoft.com" Margin="0,0,0,6"
+                                           ToolTip="RFC 3161 SHA-256 timestamp server. Required because Artifact Signing certificates expire after 3 days."/>
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Project URL (/du)" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" x:Name="txtSignUrl" Margin="0,0,0,6"
+                                           ToolTip="Optional /du URL for signed .EXE and Setup installer (not applied to .ps1 files). Auto-filled per script from #PSScriptInfo .PROJECTURI; not saved globally."/>
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="signtool.exe" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}" Margin="0,0,0,6"/>
+                                <TextBox   Grid.Row="2" Grid.Column="1" x:Name="txtSignToolPath" Margin="0,0,8,6"
+                                           ToolTip="Leave blank to auto-detect the newest compatible x64 Windows SDK signtool.exe (skips 10.0.20348)."/>
+                                <Button    Grid.Row="2" Grid.Column="2" x:Name="btnBrowseSignTool" Style="{StaticResource DarkBtn}"
+                                           Content="Browse..." Width="82" Margin="0,0,0,6"/>
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Signing Dlib DLL" VerticalAlignment="Center"
+                                           Foreground="{Binding FgMutedBrush, Source={StaticResource Theme}}"/>
+                                <TextBox   Grid.Row="3" Grid.Column="1" x:Name="txtSignDlibPath" Margin="0,0,8,0"
+                                           ToolTip="Leave blank to auto-detect Azure.CodeSigning.Dlib.dll (x64)."/>
+                                <Button    Grid.Row="3" Grid.Column="2" x:Name="btnBrowseDlib" Style="{StaticResource DarkBtn}"
+                                           Content="Browse..." Width="82"/>
+                            </Grid>
+
+                            </StackPanel>
+                        </ScrollViewer>
+                    </DockPanel>
+                </Expander>
             </StackPanel>
         </Border>
 
@@ -778,7 +949,38 @@ $txtCopyright     = $window.FindName('txtCopyright')
 $chkGenIss        = $window.FindName('chkGenIss')
 $chkIncludePs1    = $window.FindName('chkIncludePs1')
 $chkLicensePrompt = $window.FindName('chkLicensePrompt')
-$chkCompileIss    = $window.FindName('chkCompileIss')
+$chkCompileIss         = $window.FindName('chkCompileIss')
+$brdSignBadge          = $window.FindName('brdSignBadge')
+$txtSignBadge          = $window.FindName('txtSignBadge')
+$txtSignSummary        = $window.FindName('txtSignSummary')
+$chkEnableSigning      = $window.FindName('chkEnableSigning')
+$expSigning            = $window.FindName('expSigning')
+$svSigningFields       = $window.FindName('svSigningFields')
+$chkSignPs1            = $window.FindName('chkSignPs1')
+$chkSignPs1InPlace     = $window.FindName('chkSignPs1InPlace')
+$chkSignExe            = $window.FindName('chkSignExe')
+$chkSignInstaller      = $window.FindName('chkSignInstaller')
+$rbSignInline          = $window.FindName('rbSignInline')
+$rbSignMetaFile        = $window.FindName('rbSignMetaFile')
+$pnlSignInline         = $window.FindName('pnlSignInline')
+$pnlSignMetaFile       = $window.FindName('pnlSignMetaFile')
+$txtSignEndpoint       = $window.FindName('txtSignEndpoint')
+$txtSignAccount        = $window.FindName('txtSignAccount')
+$txtSignProfile        = $window.FindName('txtSignProfile')
+$chkExcludeUnusedCreds = $window.FindName('chkExcludeUnusedCreds')
+$txtSignMetaPath       = $window.FindName('txtSignMetaPath')
+$btnBrowseSignMeta     = $window.FindName('btnBrowseSignMeta')
+$btnClearSignMeta      = $window.FindName('btnClearSignMeta')
+$txtSignTimestamp      = $window.FindName('txtSignTimestamp')
+$txtSignUrl            = $window.FindName('txtSignUrl')
+$txtSignToolPath       = $window.FindName('txtSignToolPath')
+$btnBrowseSignTool     = $window.FindName('btnBrowseSignTool')
+$txtSignDlibPath       = $window.FindName('txtSignDlibPath')
+$btnBrowseDlib         = $window.FindName('btnBrowseDlib')
+$btnSaveSignCfg        = $window.FindName('btnSaveSignCfg')
+$btnResetSignCfg       = $window.FindName('btnResetSignCfg')
+$btnCheckSignTools     = $window.FindName('btnCheckSignTools')
+$txtSignCfgPath        = $window.FindName('txtSignCfgPath')
 $txtBuildState    = $window.FindName('txtBuildState')
 $txtLog           = $window.FindName('txtLog')
 $btnOpenOut       = $window.FindName('btnOpenOut')
@@ -791,17 +993,28 @@ $script:CscExe               = $null
 $script:IsccExe              = $null
 $script:IsccMajor            = 0
 $script:ToolsChecked         = $false
+$script:SignToolExe          = $null
+$script:SignDlibDll          = $null
+$script:AzCliExe             = $null
+$script:DefaultTimestampUrl  = 'http://timestamp.acs.microsoft.com'
+$script:SigningConfigDir     = Join-Path $env:LOCALAPPDATA 'PwshHostStudio'
+$script:SigningConfigPath    = Join-Path $script:SigningConfigDir 'signing-config.json'
+$script:GeneratedMetaPath    = Join-Path $script:SigningConfigDir 'metadata.generated.json'
+$script:WinHeightBeforeSign  = $null
+$script:WinTopBeforeSign     = $null
 $script:LastOutRoot          = $null
 $script:LastLoadedPs1Path    = $null
 $script:DetectedPs1Guid      = $null
 $script:DetectedPs1Version   = $null
 $script:DetectedPs1Copyright = $null
 $script:DetectedPs1License   = $null
-$script:DetectedPs1Readme    = $null
-$script:LastAutoSetVersion   = $null
-$script:LastAutoSetCopyright = $null
-$script:LastAutoSetLicense   = $null
-$script:LastAutoSetReadme    = $null
+$script:DetectedPs1Readme     = $null
+$script:DetectedPs1ProjectUri = $null
+$script:LastAutoSetVersion    = $null
+$script:LastAutoSetCopyright  = $null
+$script:LastAutoSetLicense    = $null
+$script:LastAutoSetReadme     = $null
+$script:LastAutoSetProjectUri = $null
 $script:CurrentThemeMode     = 'Auto'
 $script:Utf8NoBom            = New-Object System.Text.UTF8Encoding($false)
 $script:Utf8WithBom          = New-Object System.Text.UTF8Encoding($true)
@@ -858,6 +1071,65 @@ function Update-ToolBadges {
         $brdIsccBadge.Background  = $themeMgr.BadgeNeutralBgBrush
         $brdIsccBadge.BorderBrush = $themeMgr.BadgeNeutralBdBrush
     }
+
+    if ($null -eq $brdSignBadge -or $null -eq $txtSignBadge) { return }
+
+    if (-not [bool]$chkEnableSigning.IsChecked) {
+        $txtSignBadge.Text = 'Signing off'
+        $txtSignBadge.ToolTip = 'Enable Authenticode code signing below to sign outputs.'
+        $txtSignBadge.Foreground  = $themeMgr.BadgeNeutralFgBrush
+        $brdSignBadge.Background  = $themeMgr.BadgeNeutralBgBrush
+        $brdSignBadge.BorderBrush = $themeMgr.BadgeNeutralBdBrush
+        if ($txtSignSummary) { $txtSignSummary.Text = 'Off' }
+        return
+    }
+
+    $cfgReady = $false
+    $summaryLabel = 'Incomplete config'
+    if ([bool]$rbSignMetaFile.IsChecked) {
+        $mp = $txtSignMetaPath.Text.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($mp) -and (Test-Path -LiteralPath $mp -PathType Leaf)) {
+            $cfgReady = $true
+            $summaryLabel = "File: $([IO.Path]::GetFileName($mp))"
+        }
+        else {
+            $summaryLabel = 'Select metadata.json'
+        }
+    }
+    else {
+        $ep  = $txtSignEndpoint.Text.Trim()
+        $acc = $txtSignAccount.Text.Trim()
+        $prf = $txtSignProfile.Text.Trim()
+        if ((-not [string]::IsNullOrWhiteSpace($ep)) -and (-not [string]::IsNullOrWhiteSpace($acc)) -and (-not [string]::IsNullOrWhiteSpace($prf))) {
+            $cfgReady = $true
+            $summaryLabel = "$acc / $prf"
+        }
+        else {
+            $summaryLabel = 'Enter Endpoint / Account / Profile'
+        }
+    }
+
+    if ($txtSignSummary) { $txtSignSummary.Text = $summaryLabel }
+
+    $missing = New-Object System.Collections.Generic.List[string]
+    if (-not $script:SignToolExe) { [void]$missing.Add('signtool.exe') }
+    if (-not $script:SignDlibDll) { [void]$missing.Add('Azure.CodeSigning.Dlib.dll') }
+    if (-not $cfgReady)           { [void]$missing.Add('Azure config') }
+
+    if ($missing.Count -eq 0) {
+        $txtSignBadge.Text = 'Signing ready'
+        $txtSignBadge.ToolTip = "signtool: $($script:SignToolExe)`ndlib: $($script:SignDlibDll)"
+        $txtSignBadge.Foreground  = $themeMgr.BadgeOkFgBrush
+        $brdSignBadge.Background  = $themeMgr.BadgeOkBgBrush
+        $brdSignBadge.BorderBrush = $themeMgr.BadgeOkBdBrush
+    }
+    else {
+        $txtSignBadge.Text = 'Signing incomplete'
+        $txtSignBadge.ToolTip = 'Missing: ' + ($missing -join ', ')
+        $txtSignBadge.Foreground  = $themeMgr.BadgeWarnFgBrush
+        $brdSignBadge.Background  = $themeMgr.BadgeWarnBgBrush
+        $brdSignBadge.BorderBrush = $themeMgr.BadgeWarnBdBrush
+    }
 }
 
 function Apply-ActiveTheme {
@@ -875,6 +1147,9 @@ function Write-Log {
     param([string]$Message)
     $txtLog.AppendText("$Message`r`n")
     $txtLog.ScrollToEnd()
+    if ($window -and $window.IsVisible) {
+        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+    }
 }
 
 function ConvertTo-SafeExeName {
@@ -950,6 +1225,7 @@ function Get-Ps1Metadata {
         Version           = $null
         NormalizedVersion = $null
         Copyright         = $null
+        ProjectUri        = $null
         LicenseFile       = $null
         ReadmeFile        = $null
     }
@@ -1028,7 +1304,21 @@ function Get-Ps1Metadata {
         }
     }
 
-    # 4. Detect nearby LICENSE and README files in the same directory as the .ps1
+    # 4. Extract Project URI from #PSScriptInfo .PROJECTURI (must be an absolute http/https URL)
+    $scriptInfoMatch = [regex]::Match($text, '(?is)<#PSScriptInfo\b(.*?)#>')
+    if ($scriptInfoMatch.Success) {
+        $uriMatch = [regex]::Match($scriptInfoMatch.Groups[1].Value, '(?im)^\s*\.PROJECTURI\s+(\S+)\s*$')
+        if ($uriMatch.Success) {
+            $rawUri = $uriMatch.Groups[1].Value.Trim()
+            [Uri]$parsedProjectUri = $null
+            if ([Uri]::TryCreate($rawUri, [UriKind]::Absolute, [ref]$parsedProjectUri) -and
+                ($parsedProjectUri.Scheme -eq 'http' -or $parsedProjectUri.Scheme -eq 'https')) {
+                $result.ProjectUri = $rawUri
+            }
+        }
+    }
+
+    # 5. Detect nearby LICENSE and README files in the same directory as the .ps1
     $result.LicenseFile = Find-NearbyLicenseFile -Ps1Path $Path
     $result.ReadmeFile  = Find-NearbyReadmeFile -Ps1Path $Path
 
@@ -1044,11 +1334,12 @@ function Sync-Ps1Metadata {
 
     $trimmed = if ($null -eq $Path) { '' } else { $Path.Trim() }
     if ([string]::IsNullOrWhiteSpace($trimmed) -or -not (Test-Path -LiteralPath $trimmed -PathType Leaf)) {
-        $script:DetectedPs1Guid      = $null
-        $script:DetectedPs1Version   = $null
-        $script:DetectedPs1Copyright = $null
-        $script:DetectedPs1License   = $null
-        $script:DetectedPs1Readme    = $null
+        $script:DetectedPs1Guid       = $null
+        $script:DetectedPs1Version    = $null
+        $script:DetectedPs1Copyright  = $null
+        $script:DetectedPs1ProjectUri = $null
+        $script:DetectedPs1License    = $null
+        $script:DetectedPs1Readme     = $null
         return
     }
 
@@ -1059,11 +1350,12 @@ function Sync-Ps1Metadata {
     }
 
     $meta = Get-Ps1Metadata -Path $trimmed
-    $script:DetectedPs1Guid      = $meta.Guid
-    $script:DetectedPs1Version   = $meta.Version
-    $script:DetectedPs1Copyright = $meta.Copyright
-    $script:DetectedPs1License   = $meta.LicenseFile
-    $script:DetectedPs1Readme    = $meta.ReadmeFile
+    $script:DetectedPs1Guid       = $meta.Guid
+    $script:DetectedPs1Version    = $meta.Version
+    $script:DetectedPs1Copyright  = $meta.Copyright
+    $script:DetectedPs1ProjectUri = $meta.ProjectUri
+    $script:DetectedPs1License    = $meta.LicenseFile
+    $script:DetectedPs1Readme     = $meta.ReadmeFile
 
     # Sync Version field
     $currentVer = $txtVersion.Text.Trim()
@@ -1144,6 +1436,26 @@ function Sync-Ps1Metadata {
         $script:LastAutoSetReadme = $null
     }
 
+    # Sync Project URL (/du) field from #PSScriptInfo .PROJECTURI
+    if ($null -ne $txtSignUrl) {
+        $currentUri = $txtSignUrl.Text.Trim()
+        $canUpdateUri = $ForceFields -or
+                        $isNewFile -or
+                        [string]::IsNullOrWhiteSpace($currentUri) -or
+                        ($currentUri -eq $script:LastAutoSetProjectUri)
+
+        if ($meta.ProjectUri) {
+            if ($canUpdateUri) {
+                $txtSignUrl.Text = $meta.ProjectUri
+                $script:LastAutoSetProjectUri = $meta.ProjectUri
+            }
+        }
+        elseif (($isNewFile -and $ForceFields) -or (-not [string]::IsNullOrWhiteSpace($script:LastAutoSetProjectUri) -and ($currentUri -eq $script:LastAutoSetProjectUri))) {
+            $txtSignUrl.Text = ''
+            $script:LastAutoSetProjectUri = $null
+        }
+    }
+
     $script:LastLoadedPs1Path = $trimmed
 
     if ($LogDetection) {
@@ -1164,6 +1476,12 @@ function Sync-Ps1Metadata {
         }
         else {
             Write-Log "Detected Copyright from .ps1: (none found)"
+        }
+        if ($meta.ProjectUri) {
+            Write-Log "Detected Project URL (/du)  : $($meta.ProjectUri)"
+        }
+        else {
+            Write-Log "Detected Project URL (/du)  : (none found in #PSScriptInfo)"
         }
         if ($meta.LicenseFile) {
             Write-Log "Detected License in folder  : $($meta.LicenseFile)"
@@ -1288,6 +1606,7 @@ function Find-BuildTools {
         catch { }
     }
 
+    Find-SigningTools
     $script:ToolsChecked = $true
     if ($script:IsccExe) {
         $chkCompileIss.IsEnabled = [bool]$chkGenIss.IsChecked
@@ -1822,6 +2141,7 @@ OutputBaseFilename=__EXE_NAME__-Setup-__APP_VERSION__
 UninstallDisplayIcon={app}\{#ExeName}
 __ICON_LINE__
 __LICENSE_LINE__
+__SIGN_LINES__
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -1841,9 +2161,6 @@ __README_FILE_ENTRY__
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktopicon
-
-[Run]
-Filename: "{app}\{#ExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function FileExistsOnPath(const ExeName: string): Boolean;
@@ -1976,6 +2293,507 @@ begin
 end;
 '@
 
+function Update-SigningUiState {
+    if ($null -eq $pnlSignInline -or $null -eq $pnlSignMetaFile) { return }
+    $isMeta = [bool]$rbSignMetaFile.IsChecked
+    $pnlSignInline.Visibility   = if ($isMeta) { 'Collapsed' } else { 'Visible' }
+    $pnlSignMetaFile.Visibility = if ($isMeta) { 'Visible' } else { 'Collapsed' }
+
+    $enabled = [bool]$chkEnableSigning.IsChecked
+    $genEnabled = [bool]$chkGenIss.IsChecked
+    $chkSignPs1.IsEnabled        = $enabled
+    if ($chkSignPs1InPlace) {
+        $chkSignPs1InPlace.IsEnabled = $enabled -and [bool]$chkSignPs1.IsChecked
+    }
+    $chkSignExe.IsEnabled        = $enabled
+    $chkSignInstaller.IsEnabled  = $enabled -and $genEnabled
+    Update-ToolBadges
+}
+
+function Find-SigningTools {
+    # 1. signtool.exe (override -> newest compatible x64 Windows SDK excluding 10.0.20348 -> PATH)
+    $script:SignToolExe = $null
+    $stOverride = if ($txtSignToolPath) { $txtSignToolPath.Text.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($stOverride)) {
+        if (Test-Path -LiteralPath $stOverride -PathType Leaf) {
+            $script:SignToolExe = (Resolve-Path -LiteralPath $stOverride).Path
+        }
+    }
+    else {
+        $sdkRoots = @()
+        if (${env:ProgramFiles(x86)}) { $sdkRoots += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') }
+        if ($env:ProgramFiles)        { $sdkRoots += (Join-Path $env:ProgramFiles 'Windows Kits\10\bin') }
+        $sdkCandidates = New-Object System.Collections.Generic.List[object]
+        foreach ($root in ($sdkRoots | Select-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+            Get-ChildItem -LiteralPath $root -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_.FullName -match '\\(\d+\.\d+\.\d+\.\d+)\\x64\\signtool\.exe$') {
+                    $verStr = $Matches[1]
+                    if ($verStr -notlike '10.0.20348.*') {
+                        try {
+                            $v = [version]$verStr
+                            [void]$sdkCandidates.Add([PSCustomObject]@{ Path = $_.FullName; Version = $v })
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        $bestSdk = $sdkCandidates | Sort-Object Version -Descending | Select-Object -First 1
+        if ($bestSdk) {
+            $script:SignToolExe = $bestSdk.Path
+        }
+        else {
+            $cmdSt = Get-Command 'signtool.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmdSt -and $cmdSt.Source) { $script:SignToolExe = $cmdSt.Source }
+        }
+    }
+
+    # 2. Azure.CodeSigning.Dlib.dll (override -> standard WinGet/Microsoft/NuGet locations, prefer x64)
+    $script:SignDlibDll = $null
+    $dlOverride = if ($txtSignDlibPath) { $txtSignDlibPath.Text.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($dlOverride)) {
+        if (Test-Path -LiteralPath $dlOverride -PathType Leaf) {
+            $script:SignDlibDll = (Resolve-Path -LiteralPath $dlOverride).Path
+        }
+    }
+    else {
+        $dlibHits = New-Object System.Collections.Generic.List[string]
+        $seenDlib = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $addDlib = {
+            param([string]$Candidate)
+            if ($Candidate -and (Test-Path -LiteralPath $Candidate -PathType Leaf) -and $seenDlib.Add($Candidate)) {
+                [void]$dlibHits.Add($Candidate)
+            }
+        }
+
+        if ($env:LOCALAPPDATA) {
+            & $addDlib (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftArtifactSigningClientTools\Azure.CodeSigning.Dlib.dll')
+            $localMs = Join-Path $env:LOCALAPPDATA 'Microsoft'
+            if (Test-Path -LiteralPath $localMs -PathType Container) {
+                Get-ChildItem -LiteralPath $localMs -Filter 'Azure.CodeSigning.Dlib.dll' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                    & $addDlib $_.FullName
+                }
+            }
+        }
+
+        $pfRoots = @()
+        if (${env:ProgramFiles(x86)}) { $pfRoots += ${env:ProgramFiles(x86)} }
+        if ($env:ProgramFiles)        { $pfRoots += $env:ProgramFiles }
+        foreach ($pf in ($pfRoots | Select-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $pf -PathType Container)) { continue }
+            Get-ChildItem -LiteralPath $pf -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '(ArtifactSigning|TrustedSigning|CodeSigning)' } |
+                ForEach-Object {
+                    Get-ChildItem -LiteralPath $_.FullName -Filter 'Azure.CodeSigning.Dlib.dll' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                        & $addDlib $_.FullName
+                    }
+                }
+        }
+
+        if ($env:USERPROFILE) {
+            Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '(ArtifactSigning|Trusted\.Signing)' } |
+                ForEach-Object {
+                    Get-ChildItem -LiteralPath $_.FullName -Filter 'Azure.CodeSigning.Dlib.dll' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                        & $addDlib $_.FullName
+                    }
+                }
+            $nugetRoot = Join-Path $env:USERPROFILE '.nuget\packages'
+            if (Test-Path -LiteralPath $nugetRoot -PathType Container) {
+                foreach ($pkgName in @('microsoft.artifactsigning.client', 'microsoft.trusted.signing.client')) {
+                    $pkgDir = Join-Path $nugetRoot $pkgName
+                    if (Test-Path -LiteralPath $pkgDir -PathType Container) {
+                        Get-ChildItem -LiteralPath $pkgDir -Filter 'Azure.CodeSigning.Dlib.dll' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                            & $addDlib $_.FullName
+                        }
+                    }
+                }
+            }
+        }
+
+        $bestDlib = $dlibHits |
+            Where-Object { $_ -notmatch '\\(x86|arm64)\\' } |
+            Sort-Object {
+                if ($_ -match '\\x64\\') { 0 }
+                elseif ($_ -match 'MicrosoftArtifactSigningClientTools') { 1 }
+                else { 2 }
+            } |
+            Select-Object -First 1
+        if ($bestDlib) { $script:SignDlibDll = $bestDlib }
+    }
+
+    # 3. Azure CLI (az.cmd / az.exe)
+    $script:AzCliExe = $null
+    $cmdAz = Get-Command 'az.cmd', 'az.exe', 'az' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmdAz -and $cmdAz.Source) {
+        $script:AzCliExe = $cmdAz.Source
+    }
+    else {
+        foreach ($azCand in @(
+            'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd',
+            'C:\Program Files (x86)\Microsoft SDKs\Azure\CLI2\wbin\az.cmd'
+        )) {
+            if (Test-Path -LiteralPath $azCand -PathType Leaf) {
+                $script:AzCliExe = $azCand
+                break
+            }
+        }
+    }
+
+    if ($script:ToolsChecked) { Update-ToolBadges }
+}
+
+function Get-SigningConfigObject {
+    $ts = $txtSignTimestamp.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($ts)) { $ts = $script:DefaultTimestampUrl }
+    return [PSCustomObject]@{
+        Enabled                = [bool]$chkEnableSigning.IsChecked
+        SignPs1                = [bool]$chkSignPs1.IsChecked
+        SignPs1InPlace         = [bool]$chkSignPs1InPlace.IsChecked
+        SignExe                = [bool]$chkSignExe.IsChecked
+        SignInstaller          = [bool]$chkSignInstaller.IsChecked
+        Mode                   = if ([bool]$rbSignMetaFile.IsChecked) { 'MetadataFile' } else { 'Inline' }
+        Endpoint               = $txtSignEndpoint.Text.Trim()
+        CodeSigningAccountName = $txtSignAccount.Text.Trim()
+        CertificateProfileName = $txtSignProfile.Text.Trim()
+        ExcludeUnusedCreds     = [bool]$chkExcludeUnusedCreds.IsChecked
+        MetadataPath           = $txtSignMetaPath.Text.Trim()
+        TimestampUrl           = $ts
+        DescriptionUrl         = $txtSignUrl.Text.Trim()
+        SignToolPath           = $txtSignToolPath.Text.Trim()
+        DlibPath               = $txtSignDlibPath.Text.Trim()
+    }
+}
+
+function Save-SigningConfig {
+    if (-not (Test-Path -LiteralPath $script:SigningConfigDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $script:SigningConfigDir -Force | Out-Null
+    }
+    $cfg = Get-SigningConfigObject
+    # Project URL (/du) is per-script (auto-filled from .PROJECTURI), so do not persist one static URL
+    $cfg.PSObject.Properties.Remove('DescriptionUrl')
+    $json = $cfg | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($script:SigningConfigPath, $json, $script:Utf8NoBom)
+    if ($txtSignCfgPath) {
+        $txtSignCfgPath.Text = $script:SigningConfigPath
+        $txtSignCfgPath.ToolTip = $script:SigningConfigPath
+    }
+    Find-SigningTools
+    Update-SigningUiState
+    Write-Log "Saved signing settings to: $($script:SigningConfigPath)"
+}
+
+function Load-SigningConfig {
+    if ($txtSignCfgPath) {
+        $txtSignCfgPath.Text = $script:SigningConfigPath
+        $txtSignCfgPath.ToolTip = $script:SigningConfigPath
+    }
+    if (-not (Test-Path -LiteralPath $script:SigningConfigPath -PathType Leaf)) {
+        Update-SigningUiState
+        return
+    }
+    try {
+        $cfg = [System.IO.File]::ReadAllText($script:SigningConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -ne $cfg.Enabled)            { $chkEnableSigning.IsChecked = [bool]$cfg.Enabled }
+        if ($null -ne $cfg.SignPs1)            { $chkSignPs1.IsChecked = [bool]$cfg.SignPs1 }
+        if ($null -ne $cfg.SignPs1InPlace)     { $chkSignPs1InPlace.IsChecked = [bool]$cfg.SignPs1InPlace }
+        if ($null -ne $cfg.SignExe)            { $chkSignExe.IsChecked = [bool]$cfg.SignExe }
+        if ($null -ne $cfg.SignInstaller)      { $chkSignInstaller.IsChecked = [bool]$cfg.SignInstaller }
+        if ($cfg.Mode -eq 'MetadataFile') {
+            $rbSignMetaFile.IsChecked = $true
+        }
+        else {
+            $rbSignInline.IsChecked = $true
+        }
+        if ($null -ne $cfg.Endpoint)               { $txtSignEndpoint.Text = [string]$cfg.Endpoint }
+        if ($null -ne $cfg.CodeSigningAccountName) { $txtSignAccount.Text = [string]$cfg.CodeSigningAccountName }
+        if ($null -ne $cfg.CertificateProfileName) { $txtSignProfile.Text = [string]$cfg.CertificateProfileName }
+        if ($null -ne $cfg.ExcludeUnusedCreds)     { $chkExcludeUnusedCreds.IsChecked = [bool]$cfg.ExcludeUnusedCreds }
+        if ($null -ne $cfg.MetadataPath)           { $txtSignMetaPath.Text = [string]$cfg.MetadataPath }
+        if (-not [string]::IsNullOrWhiteSpace([string]$cfg.TimestampUrl)) {
+            $txtSignTimestamp.Text = [string]$cfg.TimestampUrl
+        }
+        else {
+            $txtSignTimestamp.Text = $script:DefaultTimestampUrl
+        }
+        # Project URL (/du) is intentionally not restored from global config; it auto-fills from each script's .PROJECTURI
+        if ($null -ne $cfg.SignToolPath)           { $txtSignToolPath.Text = [string]$cfg.SignToolPath }
+        if ($null -ne $cfg.DlibPath)               { $txtSignDlibPath.Text = [string]$cfg.DlibPath }
+    }
+    catch {
+        Write-Log "[Warning] Could not load signing settings from $($script:SigningConfigPath): $($_.Exception.Message)"
+    }
+    Update-SigningUiState
+}
+
+function Reset-SigningConfig {
+    foreach ($p in @($script:SigningConfigPath, $script:GeneratedMetaPath)) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $chkEnableSigning.IsChecked      = $false
+    $chkSignPs1.IsChecked            = $true
+    $chkSignPs1InPlace.IsChecked     = $false
+    $chkSignExe.IsChecked            = $true
+    $chkSignInstaller.IsChecked      = $true
+    $rbSignInline.IsChecked          = $true
+    $txtSignEndpoint.Text            = ''
+    $txtSignAccount.Text             = ''
+    $txtSignProfile.Text             = ''
+    $chkExcludeUnusedCreds.IsChecked = $true
+    $txtSignMetaPath.Text            = ''
+    $txtSignTimestamp.Text           = $script:DefaultTimestampUrl
+    $txtSignUrl.Text                 = ''
+    $script:LastAutoSetProjectUri    = $null
+    $txtSignToolPath.Text            = ''
+    $txtSignDlibPath.Text            = ''
+    Find-SigningTools
+    Update-SigningUiState
+    Write-Log 'Cleared saved signing settings.'
+}
+
+function Resolve-SigningMetadata {
+    $cfg = Get-SigningConfigObject
+    if ($cfg.Mode -eq 'MetadataFile') {
+        if ([string]::IsNullOrWhiteSpace($cfg.MetadataPath) -or -not (Test-Path -LiteralPath $cfg.MetadataPath -PathType Leaf)) {
+            throw 'Select a valid metadata.json file under Code Signing Settings.'
+        }
+        $metaObj = [System.IO.File]::ReadAllText($cfg.MetadataPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        foreach ($key in @('Endpoint', 'CodeSigningAccountName', 'CertificateProfileName')) {
+            if ([string]::IsNullOrWhiteSpace([string]$metaObj.$key)) {
+                throw "metadata.json is missing required property: $key"
+            }
+        }
+        $excludes = @()
+        if ($null -ne $metaObj.ExcludeCredentials) {
+            $excludes = @($metaObj.ExcludeCredentials | ForEach-Object { [string]$_ })
+        }
+        return [PSCustomObject]@{
+            MetadataPath   = (Resolve-Path -LiteralPath $cfg.MetadataPath).Path
+            RequiresAzCli  = ($excludes -notcontains 'AzureCliCredential')
+            TimestampUrl   = $cfg.TimestampUrl
+            DescriptionUrl = $cfg.DescriptionUrl
+            Mode           = 'MetadataFile'
+        }
+    }
+
+    foreach ($pair in @(
+        @{ Name = 'Endpoint URI'; Value = $cfg.Endpoint },
+        @{ Name = 'Account Name'; Value = $cfg.CodeSigningAccountName },
+        @{ Name = 'Profile Name'; Value = $cfg.CertificateProfileName }
+    )) {
+        if ([string]::IsNullOrWhiteSpace($pair.Value)) {
+            throw "Enter $($pair.Name) under Code Signing Settings (or switch to metadata.json mode)."
+        }
+    }
+
+    $parsedUri = $null
+    if (-not [Uri]::TryCreate($cfg.Endpoint, [UriKind]::Absolute, [ref]$parsedUri) -or $parsedUri.Scheme -ne 'https') {
+        throw "Endpoint URI must be a valid https:// URL (got: $($cfg.Endpoint))."
+    }
+
+    if (-not (Test-Path -LiteralPath $script:SigningConfigDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $script:SigningConfigDir -Force | Out-Null
+    }
+
+    $metaHt = [ordered]@{
+        Endpoint               = $cfg.Endpoint
+        CodeSigningAccountName = $cfg.CodeSigningAccountName
+        CertificateProfileName = $cfg.CertificateProfileName
+    }
+    if ($cfg.ExcludeUnusedCreds) {
+        $metaHt['ExcludeCredentials'] = @(
+            'EnvironmentCredential',
+            'ManagedIdentityCredential',
+            'SharedTokenCacheCredential',
+            'VisualStudioCredential',
+            'VisualStudioCodeCredential',
+            'AzurePowerShellCredential',
+            'AzureDeveloperCliCredential'
+        )
+    }
+
+    $metaJson = $metaHt | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($script:GeneratedMetaPath, $metaJson, $script:Utf8NoBom)
+
+    return [PSCustomObject]@{
+        MetadataPath   = $script:GeneratedMetaPath
+        RequiresAzCli  = $true
+        TimestampUrl   = $cfg.TimestampUrl
+        DescriptionUrl = $cfg.DescriptionUrl
+        Mode           = 'Inline'
+    }
+}
+
+function Invoke-AzCliCheck {
+    if (-not $script:AzCliExe) {
+        throw 'Azure CLI (az) was not found. Install Microsoft.AzureCLI and run "az login" before signing.'
+    }
+    $ext = [IO.Path]::GetExtension($script:AzCliExe).ToLowerInvariant()
+    if ($ext -eq '.cmd' -or $ext -eq '.bat') {
+        $comSpec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+        $res = Invoke-NativeTool -FilePath $comSpec -Arguments "/d /s /c `"`"$($script:AzCliExe)`" account get-access-token --output none`"" -WorkingDirectory $env:TEMP
+    }
+    else {
+        $res = Invoke-NativeTool -FilePath $script:AzCliExe -Arguments 'account get-access-token --output none' -WorkingDirectory $env:TEMP
+    }
+    if ($res.ExitCode -ne 0) {
+        $detail = if ($res.StdErr) { $res.StdErr.Trim() } else { 'No active login session.' }
+        throw "Azure CLI session missing or expired. Run `"az login`" and retry.`r`n$detail"
+    }
+}
+
+function Copy-ScriptAsUtf8Bom {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath
+    )
+    $resolvedSrc = (Resolve-Path -LiteralPath $SourcePath).Path
+    $destDir = Split-Path -Parent $DestinationPath
+    if ($destDir -and -not (Test-Path -LiteralPath $destDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($resolvedSrc)
+    $hasUtf8Bom  = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $hasUtf16Bom = ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)))
+    if ($hasUtf8Bom -or $hasUtf16Bom) {
+        [System.IO.File]::Copy($resolvedSrc, $DestinationPath, $true)
+        return
+    }
+    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+    try {
+        $text = $utf8Strict.GetString($bytes)
+    }
+    catch [System.Text.DecoderFallbackException] {
+        throw "Source script is not valid UTF-8 (no BOM): $resolvedSrc. Convert its encoding to UTF-8 with BOM before signing."
+    }
+    [System.IO.File]::WriteAllText($DestinationPath, $text, $script:Utf8WithBom)
+}
+
+function Invoke-SignScriptInPlace {
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][string]$MetadataPath,
+        [Parameter(Mandatory)][string]$TimestampUrl
+    )
+
+    $resolvedSrc = (Resolve-Path -LiteralPath $ScriptPath).Path
+    $srcItem = Get-Item -LiteralPath $resolvedSrc
+    if ($srcItem.IsReadOnly) {
+        throw "Source script is read-only and cannot be signed in place: $resolvedSrc"
+    }
+
+    $srcDir = Split-Path -Parent $resolvedSrc
+    $tempPs1 = Join-Path $srcDir ('__pwshhost-sign-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        Copy-ScriptAsUtf8Bom -SourcePath $resolvedSrc -DestinationPath $tempPs1
+
+        # Strip any prior trailing Authenticode signature block so re-signing after edits stays clean
+        $sr = New-Object System.IO.StreamReader($tempPs1, [System.Text.Encoding]::UTF8, $true)
+        try {
+            $content = $sr.ReadToEnd()
+            $detectedEnc = $sr.CurrentEncoding
+        }
+        finally {
+            $sr.Dispose()
+        }
+
+        $sigBlockPattern = '(?s)\r?\n# SIG # Begin signature block\r?\n(?:# SIG #[^\r\n]*\r?\n)*# SIG # End signature block[ \t]*(?:\r?\n)*\z'
+        if ([regex]::IsMatch($content, $sigBlockPattern)) {
+            $stripped = [regex]::Replace($content, $sigBlockPattern, '')
+            $nlMatch = if ($stripped.Contains("`r`n")) { "`r`n" } else { "`n" }
+            if (-not $stripped.EndsWith("`n")) { $stripped += $nlMatch }
+            [System.IO.File]::WriteAllText($tempPs1, $stripped, $detectedEnc)
+        }
+
+        Invoke-ArtifactSign -FilePath $tempPs1 -MetadataPath $MetadataPath -TimestampUrl $TimestampUrl
+
+        # Overwrite the original only after signing and timestamp verification succeeded
+        [System.IO.File]::Copy($tempPs1, $resolvedSrc, $true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPs1 -PathType Leaf) {
+            Remove-Item -LiteralPath $tempPs1 -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function ConvertTo-InnoSignValue {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return $Text.Replace('"', '').Replace("`r", '').Replace("`n", ' ').Replace('$', '$$')
+}
+
+function Invoke-ArtifactSign {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string]$MetadataPath,
+        [Parameter(Mandatory)][string]$TimestampUrl,
+        [string]$Description,
+        [string]$DescriptionUrl
+    )
+    $resolved = (Resolve-Path -LiteralPath $FilePath).Path
+    $ext = [IO.Path]::GetExtension($resolved).ToLowerInvariant()
+    $isScript  = @('.ps1', '.psm1', '.psd1') -contains $ext
+    $isPeOrMsi = @('.exe', '.dll', '.msi') -contains $ext
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    [void]$parts.Add('sign')
+    [void]$parts.Add('/fd')
+    [void]$parts.Add('SHA256')
+    [void]$parts.Add('/tr')
+    [void]$parts.Add("`"$TimestampUrl`"")
+    [void]$parts.Add('/td')
+    [void]$parts.Add('SHA256')
+    [void]$parts.Add('/dlib')
+    [void]$parts.Add("`"$($script:SignDlibDll)`"")
+    [void]$parts.Add('/dmdf')
+    [void]$parts.Add("`"$MetadataPath`"")
+
+    if ($isPeOrMsi) {
+        if (-not [string]::IsNullOrWhiteSpace($Description)) {
+            $cleanDesc = $Description.Replace('"', '').Replace("`r", '').Replace("`n", ' ').TrimEnd('\')
+            if ($cleanDesc) {
+                [void]$parts.Add('/d')
+                [void]$parts.Add("`"$cleanDesc`"")
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($DescriptionUrl)) {
+            $cleanUrl = $DescriptionUrl.Replace('"', '').Replace("`r", '').Replace("`n", ' ').Trim()
+            if ($cleanUrl) {
+                [void]$parts.Add('/du')
+                [void]$parts.Add("`"$cleanUrl`"")
+            }
+        }
+    }
+    [void]$parts.Add("`"$resolved`"")
+
+    $signRes = Invoke-NativeTool -FilePath $script:SignToolExe -Arguments ($parts -join ' ') -WorkingDirectory (Split-Path -Parent $resolved)
+    if ($signRes.ExitCode -ne 0) {
+        $msg = "signtool.exe failed (exit $($signRes.ExitCode)) on $resolved"
+        if ($signRes.StdOut) { $msg += "`r`n" + $signRes.StdOut.Trim() }
+        if ($signRes.StdErr) { $msg += "`r`n" + $signRes.StdErr.Trim() }
+        throw $msg
+    }
+
+    if ($isScript) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $resolved
+        if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate) {
+            throw "Script signature verification failed for $resolved (Status: $($sig.Status), Timestamped: $($null -ne $sig.TimeStamperCertificate))"
+        }
+    }
+    else {
+        $verRes = Invoke-NativeTool -FilePath $script:SignToolExe -Arguments "verify /pa /q `"$resolved`"" -WorkingDirectory (Split-Path -Parent $resolved)
+        if ($verRes.ExitCode -ne 0) {
+            $msg = "signtool verify /pa failed (exit $($verRes.ExitCode)) on $resolved"
+            if ($verRes.StdErr) { $msg += "`r`n" + $verRes.StdErr.Trim() }
+            throw $msg
+        }
+    }
+}
+
 function Invoke-BuildEmbeddedExe {
     param([switch]$Compile)
 
@@ -2036,6 +2854,35 @@ function Invoke-BuildEmbeddedExe {
     $includePs1InSetup  = [bool]$chkIncludePs1.IsChecked
     $includeLicensePage = [bool]$chkLicensePrompt.IsChecked
     $compileIss         = [bool]$chkCompileIss.IsChecked -and $genIss -and ($null -ne $script:IsccExe)
+    $enableSigning      = [bool]$chkEnableSigning.IsChecked
+    $signPs1            = $enableSigning -and [bool]$chkSignPs1.IsChecked
+    $signPs1InPlace     = $signPs1 -and [bool]$chkSignPs1InPlace.IsChecked
+    $signExe            = $enableSigning -and [bool]$chkSignExe.IsChecked
+    $signInstaller      = $enableSigning -and [bool]$chkSignInstaller.IsChecked -and $genIss
+    $willSignNow        = $Compile -and $enableSigning -and ($signPs1 -or $signExe -or ($signInstaller -and $compileIss))
+    $signMeta           = $null
+
+    if ($willSignNow) {
+        Find-SigningTools
+        if (-not $script:SignToolExe) {
+            [System.Windows.MessageBox]::Show($window, 'No compatible x64 signtool.exe found (SDK 10.0.20348 is not supported). Install Windows SDK or set the path under Code Signing Settings.', 'Missing signtool.exe', 'OK', 'Warning') | Out-Null
+            return
+        }
+        if (-not $script:SignDlibDll) {
+            [System.Windows.MessageBox]::Show($window, 'Azure.CodeSigning.Dlib.dll was not found. Install Microsoft.Azure.ArtifactSigningClientTools or set the path under Code Signing Settings.', 'Missing Signing Dlib', 'OK', 'Warning') | Out-Null
+            return
+        }
+        try {
+            $signMeta = Resolve-SigningMetadata
+            if ($signMeta.RequiresAzCli) {
+                Invoke-AzCliCheck
+            }
+        }
+        catch {
+            [System.Windows.MessageBox]::Show($window, $_.Exception.Message, 'Code Signing Setup Error', 'OK', 'Warning') | Out-Null
+            return
+        }
+    }
 
     $guidFromPs1 = $false
     if ($script:DetectedPs1Guid) {
@@ -2055,6 +2902,27 @@ function Invoke-BuildEmbeddedExe {
 
     $script:LastOutRoot = $outRoot
     $outExePath = Join-Path $appDir "$exeName.exe"
+
+    # 0. Sign the source .ps1 in its original folder FIRST (before embedding or generating Setup.iss)
+    $sourcePs1WasSignedInPlace = $false
+    if ($Compile -and $signPs1InPlace) {
+        if (-not $script:CscExe) {
+            Write-Log ''
+            Write-Log '[Error] Built-in Windows csc.exe was not found under Framework64\v4.0.30319. Source .ps1 was left untouched.'
+            $txtBuildState.Text = 'Missing csc.exe'
+            return
+        }
+        Write-Log "Signing source .ps1 in place: $ps1Path ..."
+        try {
+            Invoke-SignScriptInPlace -ScriptPath $ps1Path -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl
+            $sourcePs1WasSignedInPlace = $true
+        }
+        catch {
+            Write-Log "[Error] SOURCE SCRIPT SIGNING FAILED (original left untouched): $($_.Exception.Message)"
+            $txtBuildState.Text = 'Source sign failed'
+            return
+        }
+    }
 
     # 1. Read source .ps1 (auto-detecting UTF-8/UTF-16 BOM), convert to UTF-8 without BOM, GZip-compress
     $sr = New-Object System.IO.StreamReader($ps1Path, [System.Text.Encoding]::UTF8, $true)
@@ -2201,8 +3069,16 @@ finally {
         $issPubLine  = if ($issPub) { "AppPublisher=$issPub" } else { '; AppPublisher=Your Name' }
         $issCopyLine = if ($issCopy) { "AppCopyright=$issCopy" } else { '; AppCopyright=Copyright (C) Your Name' }
 
+        $signedPs1Target = $null
+        if ($Compile -and $signPs1 -and (-not $signPs1InPlace)) {
+            $signedPs1Target = Join-Path $appDir (Split-Path -Leaf $ps1Path)
+            if ([IO.Path]::GetFullPath($signedPs1Target) -ieq [IO.Path]::GetFullPath($ps1Path)) {
+                $signedPs1Target = Join-Path $appDir (([IO.Path]::GetFileNameWithoutExtension($ps1Path)) + '-signed.ps1')
+            }
+        }
+        $ps1ForSetup = if ($signedPs1Target) { $signedPs1Target } else { $ps1Path }
         $issPs1FileEntry = if ($includePs1InSetup) {
-            "Source: `"$ps1Path`"; DestDir: `"{app}`"; Flags: ignoreversion"
+            "Source: `"$ps1ForSetup`"; DestDir: `"{app}`"; Flags: ignoreversion"
         }
         else {
             '; (Source .ps1 not included in installer)'
@@ -2249,7 +3125,14 @@ finally {
         $issContent = $issContent.Replace('__COPYRIGHT_LINE__', $issCopyLine)
         $issContent = $issContent.Replace('__INSTALLER_DIR__', $installerDir)
         $issContent = $issContent.Replace('__ICON_LINE__', $issIconLine)
+        $issSignLines = if ($signInstaller) {
+            "SignTool=azsign`r`nSignedUninstaller=yes`r`nSignToolRetryCount=2"
+        }
+        else {
+            '; (Code signing disabled)'
+        }
         $issContent = $issContent.Replace('__LICENSE_LINE__', $issLicenseLine)
+        $issContent = $issContent.Replace('__SIGN_LINES__', $issSignLines)
         $issContent = $issContent.Replace('__OUT_EXE_PATH__', $outExePath)
         $issContent = $issContent.Replace('__PS1_FILE_ENTRY__', $issPs1FileEntry)
         $issContent = $issContent.Replace('__LICENSE_FILE_ENTRY__', $issLicenseFileEntry)
@@ -2267,7 +3150,8 @@ finally {
 
     $txtLog.Clear()
     Write-Log "Source files written to: $sourceDir"
-    Write-Log "  Script     : $ps1Path ($rawKb KB raw -> $gzKb KB embedded app.ps1.gz$(if ($genIss -and $includePs1InSetup) { ' + copied to {app} by Setup' }))"
+    $ps1SignNote = if ($sourcePs1WasSignedInPlace) { ' [SIGNED IN PLACE FIRST]' } else { '' }
+    Write-Log "  Script     : $ps1Path$ps1SignNote ($rawKb KB raw -> $gzKb KB embedded app.ps1.gz$(if ($genIss -and $includePs1InSetup) { ' + copied to {app} by Setup' }))"
     Write-Log "  Target EXE : $outExePath"
     Write-Log "  Mode       : $(if ($hideConsole) { 'GUI (WinExe, -WindowStyle Hidden -STA)' } else { 'Console (Exe, waits for exit code)' })"
     Write-Log "  Manifest   : $execLevel  |  Version: $verDetail"
@@ -2310,6 +3194,25 @@ finally {
         return
     }
 
+    if ($signPs1 -and (-not $signPs1InPlace)) {
+        $signedPs1Path = Join-Path $appDir (Split-Path -Leaf $ps1Path)
+        if ([IO.Path]::GetFullPath($signedPs1Path) -ieq [IO.Path]::GetFullPath($ps1Path)) {
+            $signedPs1Path = Join-Path $appDir (([IO.Path]::GetFileNameWithoutExtension($ps1Path)) + '-signed.ps1')
+        }
+        Write-Log ""
+        Write-Log "Staging (UTF-8 BOM) and signing .ps1 copy: $signedPs1Path ..."
+        try {
+            Copy-ScriptAsUtf8Bom -SourcePath $ps1Path -DestinationPath $signedPs1Path
+            Invoke-ArtifactSign -FilePath $signedPs1Path -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl
+            Write-Log "SUCCESS: Signed and verified script: $signedPs1Path"
+        }
+        catch {
+            Write-Log "[Error] SCRIPT SIGNING FAILED: $($_.Exception.Message)"
+            $txtBuildState.Text = 'Script sign failed'
+            return
+        }
+    }
+
     Write-Log ""
     Write-Log "Compiling with $($script:CscExe) ..."
     $res = Invoke-NativeTool -FilePath $script:CscExe -Arguments $cscArgs -WorkingDirectory $sourceDir
@@ -2326,18 +3229,77 @@ finally {
     $exeKb = [Math]::Round(((Get-Item -LiteralPath $outExePath).Length / 1KB), 1)
     Write-Log "SUCCESS: Built self-contained embedded EXE: $outExePath ($exeKb KB)"
 
+    if ($signExe) {
+        Write-Log ""
+        Write-Log "Signing EXE with Azure Artifact Signing ..."
+        try {
+            Invoke-ArtifactSign -FilePath $outExePath -MetadataPath $signMeta.MetadataPath -TimestampUrl $signMeta.TimestampUrl -Description $appTitle -DescriptionUrl $signMeta.DescriptionUrl
+            $exeKb = [Math]::Round(((Get-Item -LiteralPath $outExePath).Length / 1KB), 1)
+            Write-Log "SUCCESS: Signed and verified EXE: $outExePath ($exeKb KB)"
+        }
+        catch {
+            Write-Log "[Error] EXE SIGNING FAILED: $($_.Exception.Message)"
+            $txtBuildState.Text = 'EXE sign failed'
+            return
+        }
+    }
+
     if ($compileIss) {
         Write-Log ""
         Write-Log "Compiling Inno Setup installer with $($script:IsccExe) ..."
-        $isccRes = Invoke-NativeTool -FilePath $script:IsccExe -Arguments "`"$issPath`"" -WorkingDirectory $installerDir
+        $isccArgs = "`"$issPath`""
+        if ($signInstaller) {
+            $stSafe   = ConvertTo-InnoSignValue -Text $script:SignToolExe
+            $tsSafe   = ConvertTo-InnoSignValue -Text $signMeta.TimestampUrl
+            $dlibSafe = ConvertTo-InnoSignValue -Text $script:SignDlibDll
+            $metaSafe = ConvertTo-InnoSignValue -Text $signMeta.MetadataPath
+            $descSafe = (ConvertTo-InnoSignValue -Text $appTitle).TrimEnd('\')
+            $cmdParts = @(
+                "`$q$stSafe`$q",
+                'sign',
+                '/fd', 'SHA256',
+                '/tr', "`$q$tsSafe`$q",
+                '/td', 'SHA256',
+                '/dlib', "`$q$dlibSafe`$q",
+                '/dmdf', "`$q$metaSafe`$q"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($descSafe)) {
+                $cmdParts += '/d'
+                $cmdParts += "`$q$descSafe`$q"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($signMeta.DescriptionUrl)) {
+                $duSafe = ConvertTo-InnoSignValue -Text $signMeta.DescriptionUrl
+                $cmdParts += '/du'
+                $cmdParts += "`$q$duSafe`$q"
+            }
+            $cmdParts += '$f'
+            $azSignDef = $cmdParts -join ' '
+            $isccArgs = "`"/Sazsign=$azSignDef`" `"$issPath`""
+            Write-Log 'Inno Setup signing enabled (Setup + uninstaller via /Sazsign).'
+        }
+
+        $isccRes = Invoke-NativeTool -FilePath $script:IsccExe -Arguments $isccArgs -WorkingDirectory $installerDir
         if ($isccRes.StdOut) { Write-Log $isccRes.StdOut.TrimEnd() }
         if ($isccRes.StdErr) { Write-Log $isccRes.StdErr.TrimEnd() }
 
         $setupExe = Join-Path $installerDir "$exeName-Setup-$exactVer.exe"
         if ($isccRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
             $setupKb = [Math]::Round(((Get-Item -LiteralPath $setupExe).Length / 1KB), 1)
-            Write-Log "SUCCESS: Built installer $setupExe ($setupKb KB)"
-            $txtBuildState.Text = "Done ($exeKb KB EXE + Setup)"
+            if ($signInstaller) {
+                $verSetup = Invoke-NativeTool -FilePath $script:SignToolExe -Arguments "verify /pa /q `"$setupExe`"" -WorkingDirectory $installerDir
+                if ($verSetup.ExitCode -ne 0) {
+                    Write-Log "[Error] INSTALLER SIGNATURE VERIFICATION FAILED (exit $($verSetup.ExitCode)): $setupExe"
+                    if ($verSetup.StdErr) { Write-Log $verSetup.StdErr.TrimEnd() }
+                    $txtBuildState.Text = 'Setup verify failed'
+                    return
+                }
+                Write-Log "SUCCESS: Built, signed, and verified installer: $setupExe ($setupKb KB)"
+                $txtBuildState.Text = "Signed ($exeKb KB EXE + Setup)"
+            }
+            else {
+                Write-Log "SUCCESS: Built installer $setupExe ($setupKb KB)"
+                $txtBuildState.Text = "Done ($exeKb KB EXE + Setup)"
+            }
         }
         else {
             Write-Log "INSTALLER FAILED (ISCC exit code: $($isccRes.ExitCode))."
@@ -2345,7 +3307,7 @@ finally {
         }
     }
     else {
-        $txtBuildState.Text = "Done ($exeKb KB)"
+        $txtBuildState.Text = if ($signExe -or $signPs1) { "Signed ($exeKb KB)" } else { "Done ($exeKb KB)" }
     }
 }
 
@@ -2485,6 +3447,7 @@ $chkGenIss.Add_Click({
     $compileEnabled = $genEnabled -and ($null -ne $script:IsccExe)
     $chkCompileIss.IsEnabled = $compileEnabled
     if (-not $compileEnabled) { $chkCompileIss.IsChecked = $false }
+    Update-SigningUiState
 })
 
 $btnGenerateOnly.Add_Click({ Invoke-BuildEmbeddedExe })
@@ -2510,7 +3473,152 @@ $btnOpenOut.Add_Click({
 
 $btnClearLog.Add_Click({ $txtLog.Clear() })
 
+function Get-WindowWorkAreaDip {
+    $fallback = [System.Windows.SystemParameters]::WorkArea
+    try {
+        $hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $screenWa = [System.Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+            $src = [System.Windows.PresentationSource]::FromVisual($window)
+            if ($src -and $src.CompositionTarget) {
+                $m = $src.CompositionTarget.TransformFromDevice
+                $tl = $m.Transform([System.Windows.Point]::new($screenWa.Left, $screenWa.Top))
+                $br = $m.Transform([System.Windows.Point]::new($screenWa.Right, $screenWa.Bottom))
+                return [System.Windows.Rect]::new($tl, $br)
+            }
+        }
+    }
+    catch { }
+    return $fallback
+}
+
+function Set-SigningExpanderWindowSize {
+    param([bool]$Expanded)
+
+    if (-not $Expanded) {
+        if ($svSigningFields) { $svSigningFields.MaxHeight = [double]::PositiveInfinity }
+        if ($window.WindowState -eq 'Normal') {
+            if ($null -ne $script:WinHeightBeforeSign) { $window.Height = $script:WinHeightBeforeSign }
+            if ($null -ne $script:WinTopBeforeSign)    { $window.Top    = $script:WinTopBeforeSign }
+        }
+        $script:WinHeightBeforeSign = $null
+        $script:WinTopBeforeSign    = $null
+        return
+    }
+
+    if ($window.WindowState -eq 'Normal' -and $null -eq $script:WinHeightBeforeSign) {
+        $script:WinHeightBeforeSign = $window.ActualHeight
+        $script:WinTopBeforeSign    = $window.Top
+    }
+
+    $wa = Get-WindowWorkAreaDip
+    $extraNeeded  = 340.0
+    $maxWinHeight = [Math]::Max($window.MinHeight, ($wa.Height - 16.0))
+
+    if ($window.WindowState -eq 'Normal') {
+        $desiredHeight = $script:WinHeightBeforeSign + $extraNeeded
+        $newHeight = [Math]::Min($desiredHeight, $maxWinHeight)
+        if ($newHeight -gt $window.ActualHeight) {
+            $window.Height = $newHeight
+        }
+        if (($window.Top + $window.Height) -gt ($wa.Bottom - 8.0)) {
+            $window.Top = [Math]::Max($wa.Top, ($wa.Bottom - 8.0 - $window.Height))
+        }
+    }
+
+    if ($svSigningFields) {
+        $svSigningFields.MaxHeight = [Math]::Max(110.0, ($maxWinHeight - 720.0))
+    }
+}
+
+$expSigning.Add_Expanded({ Set-SigningExpanderWindowSize -Expanded $true })
+$expSigning.Add_Collapsed({ Set-SigningExpanderWindowSize -Expanded $false })
+
+$chkEnableSigning.Add_Click({ Update-SigningUiState })
+$chkSignPs1.Add_Click({ Update-SigningUiState })
+$chkSignPs1InPlace.Add_Click({ Update-SigningUiState })
+$chkSignExe.Add_Click({ Update-SigningUiState })
+$chkSignInstaller.Add_Click({ Update-SigningUiState })
+$rbSignInline.Add_Checked({ Update-SigningUiState })
+$rbSignMetaFile.Add_Checked({ Update-SigningUiState })
+$txtSignEndpoint.Add_LostFocus({ Update-ToolBadges })
+$txtSignAccount.Add_LostFocus({ Update-ToolBadges })
+$txtSignProfile.Add_LostFocus({ Update-ToolBadges })
+$txtSignMetaPath.Add_LostFocus({ Update-ToolBadges })
+$txtSignToolPath.Add_LostFocus({ Find-SigningTools })
+$txtSignDlibPath.Add_LostFocus({ Find-SigningTools })
+
+$btnBrowseSignMeta.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Select Azure Artifact Signing metadata.json'
+    $dlg.Filter = 'JSON Files (*.json)|*.json|All Files (*.*)|*.*'
+    if ($dlg.ShowDialog($window) -eq $true) {
+        $txtSignMetaPath.Text = $dlg.FileName
+        Update-ToolBadges
+    }
+})
+
+$btnClearSignMeta.Add_Click({
+    $txtSignMetaPath.Text = ''
+    Update-ToolBadges
+})
+
+$btnBrowseSignTool.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Select signtool.exe (x64)'
+    $dlg.Filter = 'signtool.exe|signtool.exe|Executables (*.exe)|*.exe|All Files (*.*)|*.*'
+    if ($dlg.ShowDialog($window) -eq $true) {
+        $txtSignToolPath.Text = $dlg.FileName
+        Find-SigningTools
+    }
+})
+
+$btnBrowseDlib.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Select Azure.CodeSigning.Dlib.dll (x64)'
+    $dlg.Filter = 'Azure.CodeSigning.Dlib.dll|Azure.CodeSigning.Dlib.dll|DLL Files (*.dll)|*.dll|All Files (*.*)|*.*'
+    if ($dlg.ShowDialog($window) -eq $true) {
+        $txtSignDlibPath.Text = $dlg.FileName
+        Find-SigningTools
+    }
+})
+
+$btnSaveSignCfg.Add_Click({
+    try {
+        Save-SigningConfig
+    }
+    catch {
+        Write-Log "[Error] Failed to save signing settings: $($_.Exception.Message)"
+    }
+})
+
+$btnResetSignCfg.Add_Click({ Reset-SigningConfig })
+
+$btnCheckSignTools.Add_Click({
+    Find-SigningTools
+    Write-Log ''
+    Write-Log '--- Code Signing Check ---'
+    Write-Log "signtool.exe : $(if ($script:SignToolExe) { $script:SignToolExe } else { 'NOT FOUND (install Windows SDK >= 10.0.22621, not 20348)' })"
+    Write-Log "Signing Dlib : $(if ($script:SignDlibDll) { $script:SignDlibDll } else { 'NOT FOUND (winget install -e --id Microsoft.Azure.ArtifactSigningClientTools)' })"
+    Write-Log "Azure CLI    : $(if ($script:AzCliExe) { $script:AzCliExe } else { 'NOT FOUND (winget install -e --id Microsoft.AzureCLI)' })"
+    try {
+        $m = Resolve-SigningMetadata
+        Write-Log "Metadata     : OK ($($m.MetadataPath))"
+        if ($m.RequiresAzCli) {
+            Invoke-AzCliCheck
+            Write-Log 'Azure Login  : OK (active token retrieved)'
+        }
+        else {
+            Write-Log 'Azure Login  : skipped (AzureCliCredential excluded in metadata.json)'
+        }
+    }
+    catch {
+        Write-Log "Config/Auth  : $($_.Exception.Message)"
+    }
+})
+
 $window.Add_ContentRendered({
+    Load-SigningConfig
     Find-BuildTools
     Apply-ActiveTheme
     $edition = if ($PSVersionTable.PSEdition -eq 'Core') { 'PowerShell' } else { 'Windows PowerShell' }
@@ -2522,7 +3630,339 @@ $window.Add_ContentRendered({
     else {
         Write-Log "Inno Setup: not detected (Setup.iss will still be generated so you can compile it later)."
     }
+    if ([bool]$chkEnableSigning.IsChecked) {
+        Write-Log "Code Signing: enabled (config: $($script:SigningConfigPath))"
+    }
 })
 
 [void]$window.ShowDialog()
 
+
+# SIG # Begin signature block
+# MII9GQYJKoZIhvcNAQcCoII9CjCCPQYCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBOvR5ng5TGrAaU
+# 5arWKjbceFa9zuFfQmL2eerYGV/ePKCCId4wggXMMIIDtKADAgECAhBUmNLR1FsZ
+# lUgTecgRwIeZMA0GCSqGSIb3DQEBDAUAMHcxCzAJBgNVBAYTAlVTMR4wHAYDVQQK
+# ExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xSDBGBgNVBAMTP01pY3Jvc29mdCBJZGVu
+# dGl0eSBWZXJpZmljYXRpb24gUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkgMjAy
+# MDAeFw0yMDA0MTYxODM2MTZaFw00NTA0MTYxODQ0NDBaMHcxCzAJBgNVBAYTAlVT
+# MR4wHAYDVQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xSDBGBgNVBAMTP01pY3Jv
+# c29mdCBJZGVudGl0eSBWZXJpZmljYXRpb24gUm9vdCBDZXJ0aWZpY2F0ZSBBdXRo
+# b3JpdHkgMjAyMDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALORKgeD
+# Bmf9np3gx8C3pOZCBH8Ppttf+9Va10Wg+3cL8IDzpm1aTXlT2KCGhFdFIMeiVPvH
+# or+Kx24186IVxC9O40qFlkkN/76Z2BT2vCcH7kKbK/ULkgbk/WkTZaiRcvKYhOuD
+# PQ7k13ESSCHLDe32R0m3m/nJxxe2hE//uKya13NnSYXjhr03QNAlhtTetcJtYmrV
+# qXi8LW9J+eVsFBT9FMfTZRY33stuvF4pjf1imxUs1gXmuYkyM6Nix9fWUmcIxC70
+# ViueC4fM7Ke0pqrrBc0ZV6U6CwQnHJFnni1iLS8evtrAIMsEGcoz+4m+mOJyoHI1
+# vnnhnINv5G0Xb5DzPQCGdTiO0OBJmrvb0/gwytVXiGhNctO/bX9x2P29Da6SZEi3
+# W295JrXNm5UhhNHvDzI9e1eM80UHTHzgXhgONXaLbZ7LNnSrBfjgc10yVpRnlyUK
+# xjU9lJfnwUSLgP3B+PR0GeUw9gb7IVc+BhyLaxWGJ0l7gpPKWeh1R+g/OPTHU3mg
+# trTiXFHvvV84wRPmeAyVWi7FQFkozA8kwOy6CXcjmTimthzax7ogttc32H83rwjj
+# O3HbbnMbfZlysOSGM1l0tRYAe1BtxoYT2v3EOYI9JACaYNq6lMAFUSw0rFCZE4e7
+# swWAsk0wAly4JoNdtGNz764jlU9gKL431VulAgMBAAGjVDBSMA4GA1UdDwEB/wQE
+# AwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTIftJqhSobyhmYBAcnz1AQ
+# T2ioojAQBgkrBgEEAYI3FQEEAwIBADANBgkqhkiG9w0BAQwFAAOCAgEAr2rd5hnn
+# LZRDGU7L6VCVZKUDkQKL4jaAOxWiUsIWGbZqWl10QzD0m/9gdAmxIR6QFm3FJI9c
+# Zohj9E/MffISTEAQiwGf2qnIrvKVG8+dBetJPnSgaFvlVixlHIJ+U9pW2UYXeZJF
+# xBA2CFIpF8svpvJ+1Gkkih6PsHMNzBxKq7Kq7aeRYwFkIqgyuH4yKLNncy2RtNwx
+# AQv3Rwqm8ddK7VZgxCwIo3tAsLx0J1KH1r6I3TeKiW5niB31yV2g/rarOoDXGpc8
+# FzYiQR6sTdWD5jw4vU8w6VSp07YEwzJ2YbuwGMUrGLPAgNW3lbBeUU0i/OxYqujY
+# lLSlLu2S3ucYfCFX3VVj979tzR/SpncocMfiWzpbCNJbTsgAlrPhgzavhgplXHT2
+# 6ux6anSg8Evu75SjrFDyh+3XOjCDyft9V77l4/hByuVkrrOj7FjshZrM77nq81YY
+# uVxzmq/FdxeDWds3GhhyVKVB0rYjdaNDmuV3fJZ5t0GNv+zcgKCf0Xd1WF81E+Al
+# GmcLfc4l+gcK5GEh2NQc5QfGNpn0ltDGFf5Ozdeui53bFv0ExpK91IjmqaOqu/dk
+# ODtfzAzQNb50GQOmxapMomE2gj4d8yu8l13bS3g7LfU772Aj6PXsCyM2la+YZr9T
+# 03u4aUoqlmZpxJTG9F9urJh4iIAGXKKy7aIwggacMIIEhKADAgECAhMzAA5QoBzA
+# 6RqoUzgTAAAADlCgMA0GCSqGSIb3DQEBDAUAMFoxCzAJBgNVBAYTAlVTMR4wHAYD
+# VQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xKzApBgNVBAMTIk1pY3Jvc29mdCBJ
+# RCBWZXJpZmllZCBDUyBFT0MgQ0EgMDMwHhcNMjYxMjIzMDA0NTU1WhcNMjYxMjI2
+# MDA0NTU1WjBdMQswCQYDVQQGEwJVUzELMAkGA1UECBMCcGExETAPBgNVBAcTCEFu
+# bnZpbGxlMRYwFAYDVQQKEw1EYW5ueSBXYXJlaGFtMRYwFAYDVQQDEw1EYW5ueSBX
+# YXJlaGFtMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAiTAUMp6jgfJZ
+# t2Obo1DtszAzjKqmTTOAUBiJdsKbK7j9/Ke3Li4xUsdYWAvYZJqHvZvd70caa1pY
+# Fnk/4t4mVFeEhLrFSkLA3y9t/tiwFHsvaChOSsIEKo/u888ELANwjYVb24NMh2n5
+# NR+zqrz3z91axyZiB0MBnRhM+Q2LegC9mzVTmyhKOMbQQTkObM/0sLxqeK+668xz
+# H7FCepttVPUIBVYlo1G9EXzz0LeX9u0PhJLwQsLcshjBzP+Lw8+0jhvCCJAHXLnL
+# Of21IGsDIqtgxLf0Nhj++QFGRcj601PbXzUhFINxS8GaUjxPZc7Nd0wwmVu6voe5
+# Q9KotGxQkz3Amg93bL4qDwDfGQFF60z8ZuxXrLaC4t9D/OkCppisVSAAFgQfpR2N
+# KfHzVzHHTwN7dqhyDACcsMIB67DBFq3q4ymAXBD75yF5bhGmZWZVVXuraRUrVJxU
+# uq2mDExwiedKbVQysvoDVLlo3xLr/+3qYDNJertIjGZEaqX1YGe1AgMBAAGjggHW
+# MIIB0jAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDA9BgNVHSUENjA0Bgor
+# BgEEAYI3YQEABggrBgEFBQcDAwYcKwYBBAGCN2GCzMacVYPZpoJ1g5y2qSaCwfeU
+# ZjAdBgNVHQ4EFgQU2wDWOZDbuEbBZaIuOqdy9w88onUwHwYDVR0jBBgwFoAUa16l
+# NMMFxWJKIVqOq3NgYtSsY4UwZwYDVR0fBGAwXjBcoFqgWIZWaHR0cDovL3d3dy5t
+# aWNyb3NvZnQuY29tL3BraW9wcy9jcmwvTWljcm9zb2Z0JTIwSUQlMjBWZXJpZmll
+# ZCUyMENTJTIwRU9DJTIwQ0ElMjAwMy5jcmwwdAYIKwYBBQUHAQEEaDBmMGQGCCsG
+# AQUFBzAChlhodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpb3BzL2NlcnRzL01p
+# Y3Jvc29mdCUyMElEJTIwVmVyaWZpZWQlMjBDUyUyMEVPQyUyMENBJTIwMDMuY3J0
+# MFQGA1UdIARNMEswSQYEVR0gADBBMD8GCCsGAQUFBwIBFjNodHRwOi8vd3d3Lm1p
+# Y3Jvc29mdC5jb20vcGtpb3BzL0RvY3MvUmVwb3NpdG9yeS5odG0wDQYJKoZIhvcN
+# AQEMBQADggIBAC1kWY+lIQpI/hIsKkaJzsOqKLeXlASV3k0M48MwgzmSh5/vGU09
+# RYMtqQI+t2mmcJr9166c4MOUD8IwHIxSGh+lvsT4K+eap81ExdG+Y/z/y2N33aAO
+# C3s1rI2rSydMBjwDjF92uG/bDB1gYfXgQxWKosjfH14on3shIHZ14hB7+7+1+xTS
+# Jevda7AmaVDpzwSyn9oeBw0wWj+7TibguPG2Ug5Zoy15/H2x3v3lIiuIz0SpFUaR
+# YLKSID1ywn7FlPUP7rUrjoJkn3SI3RvBieZRgvgYIW29dSeWCOiDhiYyef35NSrU
+# J28o15bfSXYDMd1stp3z2CjbfsuoJ4YyZTqd/Se/sazINYlIncVsj81uRgrpAMn8
+# joNmPAXlPC+fV57wMLanoqssN+V8JMUougxZ4O2yqfsjBBwXF1IULm4Eg4B2V8DU
+# WSrKlnVdHMHZFPgbFEo/7372AqjfU37/L0uvEZThEPbe5m1d/Hnz2C1g5oLf8pUx
+# cpyMd57cN4v5XcyMQDxtbujlVr2lCXm2CUFydhWJjBsnK8dHtOy9zS+oL+66UKZt
+# 8mvTafxOwrQ605P1C3jmkoqUbqFWOgb/ooUAP22nDnD1us9z6F/GWrNKQk/D/D5+
+# fznpMk10LnIN076UhamQdPL8eLKtOwoFL5bboMuTGCU2nxkpMvNM3hR6MIIGnDCC
+# BISgAwIBAgITMwAOUKAcwOkaqFM4EwAAAA5QoDANBgkqhkiG9w0BAQwFADBaMQsw
+# CQYDVQQGEwJVUzEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMSswKQYD
+# VQQDEyJNaWNyb3NvZnQgSUQgVmVyaWZpZWQgQ1MgRU9DIENBIDAzMB4XDTI2MTIy
+# MzAwNDU1NVoXDTI2MTIyNjAwNDU1NVowXTELMAkGA1UEBhMCVVMxCzAJBgNVBAgT
+# AnBhMREwDwYDVQQHEwhBbm52aWxsZTEWMBQGA1UEChMNRGFubnkgV2FyZWhhbTEW
+# MBQGA1UEAxMNRGFubnkgV2FyZWhhbTCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCC
+# AYoCggGBAIkwFDKeo4HyWbdjm6NQ7bMwM4yqpk0zgFAYiXbCmyu4/fynty4uMVLH
+# WFgL2GSah72b3e9HGmtaWBZ5P+LeJlRXhIS6xUpCwN8vbf7YsBR7L2goTkrCBCqP
+# 7vPPBCwDcI2FW9uDTIdp+TUfs6q898/dWscmYgdDAZ0YTPkNi3oAvZs1U5soSjjG
+# 0EE5DmzP9LC8anivuuvMcx+xQnqbbVT1CAVWJaNRvRF889C3l/btD4SS8ELC3LIY
+# wcz/i8PPtI4bwgiQB1y5yzn9tSBrAyKrYMS39DYY/vkBRkXI+tNT2181IRSDcUvB
+# mlI8T2XOzXdMMJlbur6HuUPSqLRsUJM9wJoPd2y+Kg8A3xkBRetM/GbsV6y2guLf
+# Q/zpAqaYrFUgABYEH6UdjSnx81cxx08De3aocgwAnLDCAeuwwRat6uMpgFwQ++ch
+# eW4RpmVmVVV7q2kVK1ScVLqtpgxMcInnSm1UMrL6A1S5aN8S6//t6mAzSXq7SIxm
+# RGql9WBntQIDAQABo4IB1jCCAdIwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMC
+# B4AwPQYDVR0lBDYwNAYKKwYBBAGCN2EBAAYIKwYBBQUHAwMGHCsGAQQBgjdhgszG
+# nFWD2aaCdYOctqkmgsH3lGYwHQYDVR0OBBYEFNsA1jmQ27hGwWWiLjqncvcPPKJ1
+# MB8GA1UdIwQYMBaAFGtepTTDBcViSiFajqtzYGLUrGOFMGcGA1UdHwRgMF4wXKBa
+# oFiGVmh0dHA6Ly93d3cubWljcm9zb2Z0LmNvbS9wa2lvcHMvY3JsL01pY3Jvc29m
+# dCUyMElEJTIwVmVyaWZpZWQlMjBDUyUyMEVPQyUyMENBJTIwMDMuY3JsMHQGCCsG
+# AQUFBwEBBGgwZjBkBggrBgEFBQcwAoZYaHR0cDovL3d3dy5taWNyb3NvZnQuY29t
+# L3BraW9wcy9jZXJ0cy9NaWNyb3NvZnQlMjBJRCUyMFZlcmlmaWVkJTIwQ1MlMjBF
+# T0MlMjBDQSUyMDAzLmNydDBUBgNVHSAETTBLMEkGBFUdIAAwQTA/BggrBgEFBQcC
+# ARYzaHR0cDovL3d3dy5taWNyb3NvZnQuY29tL3BraW9wcy9Eb2NzL1JlcG9zaXRv
+# cnkuaHRtMA0GCSqGSIb3DQEBDAUAA4ICAQAtZFmPpSEKSP4SLCpGic7Dqii3l5QE
+# ld5NDOPDMIM5koef7xlNPUWDLakCPrdppnCa/deunODDlA/CMByMUhofpb7E+Cvn
+# mqfNRMXRvmP8/8tjd92gDgt7NayNq0snTAY8A4xfdrhv2wwdYGH14EMViqLI3x9e
+# KJ97ISB2deIQe/u/tfsU0iXr3WuwJmlQ6c8Esp/aHgcNMFo/u04m4LjxtlIOWaMt
+# efx9sd795SIriM9EqRVGkWCykiA9csJ+xZT1D+61K46CZJ90iN0bwYnmUYL4GCFt
+# vXUnlgjog4YmMnn9+TUq1CdvKNeW30l2AzHdbLad89go237LqCeGMmU6nf0nv7Gs
+# yDWJSJ3FbI/NbkYK6QDJ/I6DZjwF5Twvn1ee8DC2p6KrLDflfCTFKLoMWeDtsqn7
+# IwQcFxdSFC5uBIOAdlfA1FkqypZ1XRzB2RT4GxRKP+9+9gKo31N+/y9LrxGU4RD2
+# 3uZtXfx589gtYOaC3/KVMXKcjHee3DeL+V3MjEA8bW7o5Va9pQl5tglBcnYViYwb
+# JyvHR7Tsvc0vqC/uulCmbfJr02n8TsK0OtOT9Qt45pKKlG6hVjoG/6KFAD9tpw5w
+# 9brPc+hfxlqzSkJPw/w+fn856TJNdC5yDdO+lIWpkHTy/HiyrTsKBS+W26DLkxgl
+# Np8ZKTLzTN4UejCCBygwggUQoAMCAQICEzMAAAAVBT5uGY6TKdkAAAAAABUwDQYJ
+# KoZIhvcNAQEMBQAwYzELMAkGA1UEBhMCVVMxHjAcBgNVBAoTFU1pY3Jvc29mdCBD
+# b3Jwb3JhdGlvbjE0MDIGA1UEAxMrTWljcm9zb2Z0IElEIFZlcmlmaWVkIENvZGUg
+# U2lnbmluZyBQQ0EgMjAyMTAeFw0yNjAzMjYxODExMjhaFw0zMTAzMjYxODExMjha
+# MFoxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24x
+# KzApBgNVBAMTIk1pY3Jvc29mdCBJRCBWZXJpZmllZCBDUyBFT0MgQ0EgMDMwggIi
+# MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDg9Ms9AqovDnMePvMOe+KybhCd
+# 8+lokzYORlS3kBVXseecbyGwBcsenlm5bLtMGPjiIFLzBQF+ghlVV/U29q5GcdeE
+# EBCHTTGhL2koIrLc4UrliMRcbv9mOMtR/l7/xAmv0Fx4BJHn1dHt37fvrBqXmKjK
+# fGf5DpyO/+hnV7TEreMtS19iO+bjZ/9Hnpg3PCk0e7YSbRTFkx97FZwRWpC4s3Ne
+# pRfRXQh/WMAj7JmsYeVZohi4TF5yW2JMrJZqwHcyzJZYtD2Hlno5ZEJkdiZcEaxH
+# OobmwO06Z1J9c23ps9PGIhGaq1sKLEAz9Doc5rLkYWGteDrscKhAp2kIc/oYlH9I
+# j6BkOqqgWINEkEtC8ZNG1Mak+h3o65aj0iQKmdxW7IZaHO5cuyoMi+KtYfXeIIg3
+# sVIbS2EL8kUtsDGdEqNqAq/isqTi1jXqLe6iKp1ni1SPdvPW9G03CTsYF68b/yuI
+# QRwbdoBCXemMNJCS0dorCRY4b2WAAy4ng7SANcEgrBgZf535+QfLU5hGzrKjIpbM
+# abauWb5FKWUKkMsPcXFkXRWO4noKPm4KWlFypqOpbJ/KONVReIlxHQRegAOBzIhR
+# B7gr9IDQ1sc2MgOgQ+xVGW4oq4HD0mfAiwiyLskZrkaQ7JoanYjBNcR9RS26YxAV
+# bcBtLitFTzCIEg5ZdQIDAQABo4IB3DCCAdgwDgYDVR0PAQH/BAQDAgGGMBAGCSsG
+# AQQBgjcVAQQDAgEAMB0GA1UdDgQWBBRrXqU0wwXFYkohWo6rc2Bi1KxjhTBUBgNV
+# HSAETTBLMEkGBFUdIAAwQTA/BggrBgEFBQcCARYzaHR0cDovL3d3dy5taWNyb3Nv
+# ZnQuY29tL3BraW9wcy9Eb2NzL1JlcG9zaXRvcnkuaHRtMBkGCSsGAQQBgjcUAgQM
+# HgoAUwB1AGIAQwBBMBIGA1UdEwEB/wQIMAYBAf8CAQAwHwYDVR0jBBgwFoAU2UEp
+# sA8PY2zvadf1zSmepEhqMOYwcAYDVR0fBGkwZzBloGOgYYZfaHR0cDovL3d3dy5t
+# aWNyb3NvZnQuY29tL3BraW9wcy9jcmwvTWljcm9zb2Z0JTIwSUQlMjBWZXJpZmll
+# ZCUyMENvZGUlMjBTaWduaW5nJTIwUENBJTIwMjAyMS5jcmwwfQYIKwYBBQUHAQEE
+# cTBvMG0GCCsGAQUFBzAChmFodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpb3Bz
+# L2NlcnRzL01pY3Jvc29mdCUyMElEJTIwVmVyaWZpZWQlMjBDb2RlJTIwU2lnbmlu
+# ZyUyMFBDQSUyMDIwMjEuY3J0MA0GCSqGSIb3DQEBDAUAA4ICAQBdbiI8zwXLX8gl
+# JEh/8Q22UMCUhWBO46Z9FPhwOR3mdlqRVLkYOon/MczUwrjDhx3X99SPH5PSflkG
+# oTvnO9ZWHM5YFVYpO7NYuB+mfVSGAGZwiGOASWk0i2B7vn9nElJJmoiXxugfH5Yd
+# BsrUgTt0AFNXkzmqTgk+S1Hxb1u/0HCqEHVZPk2A/6eJXYbtpRM5Fcz00jisUl9B
+# RZgSebODV85bBzOveqyC3f0PnHCxRJNhMb8xP/sB/VI7pf2rheSV7zqUSv8vn/fI
+# MblXeaVIlpqoq8SP9BJMjE/CoVXJxnkZQRM1Fa7kN9yztvReOhxSgPgpZx/Xl/jk
+# wyEFVJTBfBp3sTgfIc/pmqv2ehtakL2AEj78EmOPQohxJT3wyX+P78GA25tLpAvz
+# j3RMMHd8z18ZuuVi+60MAzGpOASH1L8Nlr3fZRZnQO+pyye2DCvYmHaIfdUgYJqn
+# 7noxxGVv89+RaETh1tgCDvwNpFCSG7vl5A4ako+2fx409r9TWjXC7Oif1IQ5ZJzB
+# 4Rf8GvBiHYjvMmHpledp1FGRLdSRFVpC3/OKpZY6avIqZp7+8pP/WQP903DdgrvA
+# T6W4xPOBxXPa4tGksN3SuqJaiFYHSNyeBufn8iseujW4IbBSbHD4BPqbF3qZ+7nG
+# 9d/d/G2/Lx4kH9cCmBfmsZdSkHmukDCCB54wggWGoAMCAQICEzMAAAAHh6M0o3ul
+# jhwAAAAAAAcwDQYJKoZIhvcNAQEMBQAwdzELMAkGA1UEBhMCVVMxHjAcBgNVBAoT
+# FU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjFIMEYGA1UEAxM/TWljcm9zb2Z0IElkZW50
+# aXR5IFZlcmlmaWNhdGlvbiBSb290IENlcnRpZmljYXRlIEF1dGhvcml0eSAyMDIw
+# MB4XDTIxMDQwMTIwMDUyMFoXDTM2MDQwMTIwMTUyMFowYzELMAkGA1UEBhMCVVMx
+# HjAcBgNVBAoTFU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjE0MDIGA1UEAxMrTWljcm9z
+# b2Z0IElEIFZlcmlmaWVkIENvZGUgU2lnbmluZyBQQ0EgMjAyMTCCAiIwDQYJKoZI
+# hvcNAQEBBQADggIPADCCAgoCggIBALLwwK8ZiCji3VR6TElsaQhVCbRS/3pK+MHr
+# JSj3Zxd3KU3rlfL3qrZilYKJNqztA9OQacr1AwoNcHbKBLbsQAhBnIB34zxf52bD
+# pIO3NJlfIaTE/xrweLoQ71lzCHkD7A4As1Bs076Iu+mA6cQzsYYH/Cbl1icwQ6C6
+# 5rU4V9NQhNUwgrx9rGQ//h890Q8JdjLLw0nV+ayQ2Fbkd242o9kH82RZsH3HEyqj
+# AB5a8+Ae2nPIPc8sZU6ZE7iRrRZywRmrKDp5+TcmJX9MRff241UaOBs4NmHOyke8
+# oU1TYrkxh+YeHgfWo5tTgkoSMoayqoDpHOLJs+qG8Tvh8SnifW2Jj3+ii11TS8/F
+# GngEaNAWrbyfNrC69oKpRQXY9bGH6jn9NEJv9weFxhTwyvx9OJLXmRGbAUXN1U9n
+# f4lXezky6Uh/cgjkVd6CGUAf0K+Jw+GE/5VpIVbcNr9rNE50Sbmy/4RTCEGvOq3G
+# hjITbCa4crCzTTHgYYjHs1NbOc6brH+eKpWLtr+bGecy9CrwQyx7S/BfYJ+ozst7
+# +yZtG2wR461uckFu0t+gCwLdN0A6cFtSRtR8bvxVFyWwTtgMMFRuBa3vmUOTnfKL
+# sLefRaQcVTgRnzeLzdpt32cdYKp+dhr2ogc+qM6K4CBI5/j4VFyC4QFeUP2YAidL
+# tvpXRRo3AgMBAAGjggI1MIICMTAOBgNVHQ8BAf8EBAMCAYYwEAYJKwYBBAGCNxUB
+# BAMCAQAwHQYDVR0OBBYEFNlBKbAPD2Ns72nX9c0pnqRIajDmMFQGA1UdIARNMEsw
+# SQYEVR0gADBBMD8GCCsGAQUFBwIBFjNodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20v
+# cGtpb3BzL0RvY3MvUmVwb3NpdG9yeS5odG0wGQYJKwYBBAGCNxQCBAweCgBTAHUA
+# YgBDAEEwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSMEGDAWgBTIftJqhSobyhmYBAcn
+# z1AQT2ioojCBhAYDVR0fBH0wezB5oHegdYZzaHR0cDovL3d3dy5taWNyb3NvZnQu
+# Y29tL3BraW9wcy9jcmwvTWljcm9zb2Z0JTIwSWRlbnRpdHklMjBWZXJpZmljYXRp
+# b24lMjBSb290JTIwQ2VydGlmaWNhdGUlMjBBdXRob3JpdHklMjAyMDIwLmNybDCB
+# wwYIKwYBBQUHAQEEgbYwgbMwgYEGCCsGAQUFBzAChnVodHRwOi8vd3d3Lm1pY3Jv
+# c29mdC5jb20vcGtpb3BzL2NlcnRzL01pY3Jvc29mdCUyMElkZW50aXR5JTIwVmVy
+# aWZpY2F0aW9uJTIwUm9vdCUyMENlcnRpZmljYXRlJTIwQXV0aG9yaXR5JTIwMjAy
+# MC5jcnQwLQYIKwYBBQUHMAGGIWh0dHA6Ly9vbmVvY3NwLm1pY3Jvc29mdC5jb20v
+# b2NzcDANBgkqhkiG9w0BAQwFAAOCAgEAfyUqnv7Uq+rdZgrbVyNMul5skONbhls5
+# fccPlmIbzi+OwVdPQ4H55v7VOInnmezQEeW4LqK0wja+fBznANbXLB0KrdMCbHQp
+# bLvG6UA/Xv2pfpVIE1CRFfNF4XKO8XYEa3oW8oVH+KZHgIQRIwAbyFKQ9iyj4aOW
+# eAzwk+f9E5StNp5T8FG7/VEURIVWArbAzPt9ThVN3w1fAZkF7+YU9kbq1bCR2YD+
+# MtunSQ1Rft6XG7b4e0ejRA7mB2IoX5hNh3UEauY0byxNRG+fT2MCEhQl9g2i2fs6
+# VOG19CNep7SquKaBjhWmirYyANb0RJSLWjinMLXNOAga10n8i9jqeprzSMU5ODmr
+# MCJE12xS/NWShg/tuLjAsKP6SzYZ+1Ry358ZTFcx0FS/mx2vSoU8s8HRvy+rnXqy
+# UJ9HBqS0DErVLjQwK8VtsBdekBmdTbQVoCgPCqr+PDPB3xajYnzevs7eidBsM71P
+# INK2BoE2UfMwxCCX3mccFgx6UsQeRSdVVVNSyALQe6PT12418xon2iDGE81OGCre
+# LzDcMAZnrUAx4XQLUz6ZTl65yPUiOh3k7Yww94lDf+8oG2oZmDh5O1Qe38E+M3vh
+# KwmzIeoB1dVLlz4i3IpaDcR+iuGjH2TdaC1ZOmBXiCRKJLj4DT2uhJ04ji+tHD6n
+# 58vhavFIrmcxghqRMIIajQIBATBxMFoxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVN
+# aWNyb3NvZnQgQ29ycG9yYXRpb24xKzApBgNVBAMTIk1pY3Jvc29mdCBJRCBWZXJp
+# ZmllZCBDUyBFT0MgQ0EgMDMCEzMADlCgHMDpGqhTOBMAAAAOUKAwDQYJYIZIAWUD
+# BAIBBQCgXjAQBgorBgEEAYI3AgEMMQIwADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGC
+# NwIBBDAvBgkqhkiG9w0BCQQxIgQg3RO0nH0H0hfXMFmhbaiMgSVc8zxFnCr56J8k
+# mj4ZVpgwDQYJKoZIhvcNAQEBBQAEggGANV0XHAKkvn3yMjCyLM1B+mfOy0kDnpsW
+# hUZ1J3UM1d95j/m0nWeYWoLlC6Kq8Epn70H4SB1H34YtOyqmRx9+RejGSGTJRD7x
+# 7puZzz4QqL78kDKWxyo1MuxpfG1l9ckdsA1fyMB/vlvHRIqHkF9pDYgw5k31wcKf
+# GIyULyKXFLFsNfKDXdjsd5MFJN8K+DkQqZJhbUCkyAQoRBMv/ZvLk09MIpH/YEGP
+# 37rkFrZeUGBkSxlDXKuy941u3p5geO2bP1e6ylKN71Y8k5UdY/U67WfKqOTXT6jJ
+# eoAThQ0bWO/cAtcASeM6MePbT7TfocsWL/4DeYEdq5Y15JGj3tFNroCdTqEHUr6K
+# cU8ZQftLGzNiYY0C4mqXdGmypbH+O6X1t6yNiqnyb/e5l04Z3wnmsm4A++mPV1hX
+# 3dRbTdhid+QbyiVXQ0Iauy/61IY2CuTJ3caRL02oc03zI/1b98KNiKnVTlUi4in7
+# SjBoHCCwlOLnIQHjWGyiddVKH/3QjbgGoYIYETCCGA0GCisGAQQBgjcDAwExghf9
+# MIIX+QYJKoZIhvcNAQcCoIIX6jCCF+YCAQMxDzANBglghkgBZQMEAgEFADCCAWIG
+# CyqGSIb3DQEJEAEEoIIBUQSCAU0wggFJAgEBBgorBgEEAYRZCgMBMDEwDQYJYIZI
+# AWUDBAIBBQAEIJgGLBLzN9icldGY/2nAMlI4nhVJZyzmZEsVadeOuMVBAgZrKmKF
+# 7DoYEzIwMjYxMjIzMDIxNDE5LjAzMVowBIACAfSggeGkgd4wgdsxCzAJBgNVBAYT
+# AlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMRAwDgYDVQQHEwdSZWRtb25kMR4wHAYD
+# VQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xJTAjBgNVBAsTHE1pY3Jvc29mdCBB
+# bWVyaWNhIE9wZXJhdGlvbnMxJzAlBgNVBAsTHm5TaGllbGQgVFNTIEVTTjpBNTAw
+# LTA1RTAtRDk0NzE1MDMGA1UEAxMsTWljcm9zb2Z0IFB1YmxpYyBSU0EgVGltZSBT
+# dGFtcGluZyBBdXRob3JpdHmggg8hMIIHgjCCBWqgAwIBAgITMwAAAAXlzw//Zi7J
+# hwAAAAAABTANBgkqhkiG9w0BAQwFADB3MQswCQYDVQQGEwJVUzEeMBwGA1UEChMV
+# TWljcm9zb2Z0IENvcnBvcmF0aW9uMUgwRgYDVQQDEz9NaWNyb3NvZnQgSWRlbnRp
+# dHkgVmVyaWZpY2F0aW9uIFJvb3QgQ2VydGlmaWNhdGUgQXV0aG9yaXR5IDIwMjAw
+# HhcNMjAxMTE5MjAzMjMxWhcNMzUxMTE5MjA0MjMxWjBhMQswCQYDVQQGEwJVUzEe
+# MBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3Nv
+# ZnQgUHVibGljIFJTQSBUaW1lc3RhbXBpbmcgQ0EgMjAyMDCCAiIwDQYJKoZIhvcN
+# AQEBBQADggIPADCCAgoCggIBAJ5851Jj/eDFnwV9Y7UGIqMcHtfnlzPREwW9ZUZH
+# d5HBXXBvf7KrQ5cMSqFSHGqg2/qJhYqOQxwuEQXG8kB41wsDJP5d0zmLYKAY8Zxv
+# 3lYkuLDsfMuIEqvGYOPURAH+Ybl4SJEESnt0MbPEoKdNihwM5xGv0rGofJ1qOYST
+# Ncc55EbBT7uq3wx3mXhtVmtcCEr5ZKTkKKE1CxZvNPWdGWJUPC6e4uRfWHIhZcgC
+# sJ+sozf5EeH5KrlFnxpjKKTavwfFP6XaGZGWUG8TZaiTogRoAlqcevbiqioUz1Yt
+# 4FRK53P6ovnUfANjIgM9JDdJ4e0qiDRm5sOTiEQtBLGd9Vhd1MadxoGcHrRCsS5r
+# O9yhv2fjJHrmlQ0EIXmp4DhDBieKUGR+eZ4CNE3ctW4uvSDQVeSp9h1SaPV8UWEf
+# yTxgGjOsRpeexIveR1MPTVf7gt8hY64XNPO6iyUGsEgt8c2PxF87E+CO7A28TpjN
+# q5eLiiunhKbq0XbjkNoU5JhtYUrlmAbpxRjb9tSreDdtACpm3rkpxp7AQndnI0Sh
+# u/fk1/rE3oWsDqMX3jjv40e8KN5YsJBnczyWB4JyeeFMW3JBfdeAKhzohFe8U5w9
+# WuvcP1E8cIxLoKSDzCCBOu0hWdjzKNu8Y5SwB1lt5dQhABYyzR3dxEO/T1K/BVF3
+# rV69AgMBAAGjggIbMIICFzAOBgNVHQ8BAf8EBAMCAYYwEAYJKwYBBAGCNxUBBAMC
+# AQAwHQYDVR0OBBYEFGtpKDo1L0hjQM972K9J6T7ZPdshMFQGA1UdIARNMEswSQYE
+# VR0gADBBMD8GCCsGAQUFBwIBFjNodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtp
+# b3BzL0RvY3MvUmVwb3NpdG9yeS5odG0wEwYDVR0lBAwwCgYIKwYBBQUHAwgwGQYJ
+# KwYBBAGCNxQCBAweCgBTAHUAYgBDAEEwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSME
+# GDAWgBTIftJqhSobyhmYBAcnz1AQT2ioojCBhAYDVR0fBH0wezB5oHegdYZzaHR0
+# cDovL3d3dy5taWNyb3NvZnQuY29tL3BraW9wcy9jcmwvTWljcm9zb2Z0JTIwSWRl
+# bnRpdHklMjBWZXJpZmljYXRpb24lMjBSb290JTIwQ2VydGlmaWNhdGUlMjBBdXRo
+# b3JpdHklMjAyMDIwLmNybDCBlAYIKwYBBQUHAQEEgYcwgYQwgYEGCCsGAQUFBzAC
+# hnVodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpb3BzL2NlcnRzL01pY3Jvc29m
+# dCUyMElkZW50aXR5JTIwVmVyaWZpY2F0aW9uJTIwUm9vdCUyMENlcnRpZmljYXRl
+# JTIwQXV0aG9yaXR5JTIwMjAyMC5jcnQwDQYJKoZIhvcNAQEMBQADggIBAF+Idsd+
+# bbVaFXXnTHho+k7h2ESZJRWluLE0Oa/pO+4ge/XEizXvhs0Y7+KVYyb4nHlugBes
+# nFqBGEdC2IWmtKMyS1OWIviwpnK3aL5JedwzbeBF7POyg6IGG/XhhJ3UqWeWTO+C
+# zb1c2NP5zyEh89F72u9UIw+IfvM9lzDmc2O2END7MPnrcjWdQnrLn1Ntday7JSyr
+# DvBdmgbNnCKNZPmhzoa8PccOiQljjTW6GePe5sGFuRHzdFt8y+bN2neF7Zu8hTO1
+# I64XNGqst8S+w+RUdie8fXC1jKu3m9KGIqF4aldrYBamyh3g4nJPj/LR2CBaLyD+
+# 2BuGZCVmoNR/dSpRCxlot0i79dKOChmoONqbMI8m04uLaEHAv4qwKHQ1vBzbV/nG
+# 89LDKbRSSvijmwJwxRxLLpMQ/u4xXxFfR4f/gksSkbJp7oqLwliDm/h+w0aJ/U5c
+# cnYhYb7vPKNMN+SZDWycU5ODIRfyoGl59BsXR/HpRGtiJquOYGmvA/pk5vC1lcnb
+# eMrcWD/26ozePQ/TWfNXKBOmkFpvPE8CH+EeGGWzqTCjdAsno2jzTeNSxlx3glDG
+# Jgcdz5D/AAxw9Sdgq/+rY7jjgs7X6fqPTXPmaCAJKVHAP19oEjJIBwD1LyHbaEgB
+# xFCogYSOiUIr0Xqcr1nJfiWG2GwYe6ZoAF1bMIIHlzCCBX+gAwIBAgITMwAAAGBy
+# BiSKSgW42QAAAAAAYDANBgkqhkiG9w0BAQwFADBhMQswCQYDVQQGEwJVUzEeMBwG
+# A1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQg
+# UHVibGljIFJTQSBUaW1lc3RhbXBpbmcgQ0EgMjAyMDAeFw0yNjA5MTcxODU3Mjda
+# Fw0yNzA5MTQxODU3MjdaMIHbMQswCQYDVQQGEwJVUzETMBEGA1UECBMKV2FzaGlu
+# Z3RvbjEQMA4GA1UEBxMHUmVkbW9uZDEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBv
+# cmF0aW9uMSUwIwYDVQQLExxNaWNyb3NvZnQgQW1lcmljYSBPcGVyYXRpb25zMScw
+# JQYDVQQLEx5uU2hpZWxkIFRTUyBFU046QTUwMC0wNUUwLUQ5NDcxNTAzBgNVBAMT
+# LE1pY3Jvc29mdCBQdWJsaWMgUlNBIFRpbWUgU3RhbXBpbmcgQXV0aG9yaXR5MIIC
+# IjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAmhNjS8BTx4r6Q3zHgEqciUf2
+# JBMVwiIRCV82vlxzmNYRpAOmqNmne9T8FJFgZ6e9Oz6gezhRB+F8F49Si6nB++sT
+# +uSdFsxXTlF8rnzmBBefi/Z4ohZK2txCV0nNcMw7hICTvEEqNgK4ZlpchXVr8chY
+# +xULKyRUarNXGI7yabgviPWpmYB+W/GoHlnfV6Ld5anYNyH4USOTSVVQA/1IpX+9
+# G4O70udmve0nNXTMHaZqtctuT7+iLalp6AD2UWkg0U/ozvL1ZVPGY3XIqpoP4RIO
+# U2SJ+Q9v8IA3eZeINtAInBK88C+7AFvfydqru6PvgOyZwm778JAmrfBCA+FjOY4f
+# yfaig1lJc11/9sR+L67BbLXrjxmbm6MNgxjJ96L9LjyVVKRW45MbEwoWfYpxkSZ7
+# N5Vz908/a4togyXYqhpjcmzUdwYQfXvKSXZMEF5xUGKefzfhWcfOOREb6nfUKMTX
+# NIIKEQPUVrSp04wKf9qQO1sk6KtoEP14ZE1hI2B8kLAppG//CWKDzKMUCTUNyz8T
+# GeS/MwZ8sT5at4n8GYTj31LTva49YNTihJALBSZicyRn7i8E3NQG5LhlU6RTnKNG
+# CVnMdIK/UFXxTlWYQQF3sN3FzRpSXm5k1DPajiOQqK9/GDEFFnOCoo7okLChqn6V
+# HpLkuItQQPBuPbHI4t8CAwEAAaOCAcswggHHMB0GA1UdDgQWBBSIVCh0YVAEOxMJ
+# uILekqO3XtpqYjAfBgNVHSMEGDAWgBRraSg6NS9IY0DPe9ivSek+2T3bITBsBgNV
+# HR8EZTBjMGGgX6BdhltodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpb3BzL2Ny
+# bC9NaWNyb3NvZnQlMjBQdWJsaWMlMjBSU0ElMjBUaW1lc3RhbXBpbmclMjBDQSUy
+# MDIwMjAuY3JsMHkGCCsGAQUFBwEBBG0wazBpBggrBgEFBQcwAoZdaHR0cDovL3d3
+# dy5taWNyb3NvZnQuY29tL3BraW9wcy9jZXJ0cy9NaWNyb3NvZnQlMjBQdWJsaWMl
+# MjBSU0ElMjBUaW1lc3RhbXBpbmclMjBDQSUyMDIwMjAuY3J0MAwGA1UdEwEB/wQC
+# MAAwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwDgYDVR0PAQH/BAQDAgeAMGYGA1Ud
+# IARfMF0wUQYMKwYBBAGCN0yDfQEBMEEwPwYIKwYBBQUHAgEWM2h0dHA6Ly93d3cu
+# bWljcm9zb2Z0LmNvbS9wa2lvcHMvRG9jcy9SZXBvc2l0b3J5Lmh0bTAIBgZngQwB
+# BAIwDQYJKoZIhvcNAQEMBQADggIBAFeL5n8pBTSXPRm05dicbm+CuaLpcAM/kCh7
+# yxKbo7LY1xYhw5yIa/elOWLjphVWufGgnnEXBqq42uGDPOAzFRFHuBlw8h27Cxlu
+# osTMcxs8Ers9rgQb7NgnHHNufczmr7lzn7dkITnLwYo4l12xbkkj2VwC1L0eYtbh
+# JEjsqbgXnaOH1ArOPb/rxqXtnarEuDvZiBMwbNl7LkQXlTmDSjh8AnF5V8OCmvAe
+# Sz7DMG3zDtxmFbfzV0BseJWTz1ZiJzTXvOCVGh0sCC0m+xVBxpn+fE8kstkKIVO8
+# D4MZrAt9roQFYH/AKo3dnTjrq88UuA76qpRaZhr0+zf2iF0gKAHBgGYPNnPZ73IH
+# QRJMQifSCq/MoWQa38O3sfacDR2vgxvDZ+jfo7LQFXg+CCgH2hz6HZfhfD8SnTe9
+# mAYHY/RMaHhR9+jJ0qlbvFjHaEBF3isAqWopsTJWVDMPEy47hwOIfkAyL9c4/ccI
+# lzS0nFHRKxhN54OX1N/bNwZxwbSHLoX7Y+VSdWEfp/wrnbUofI5Kyhage4gZOMZX
+# t33cxxVFGBrTkqpNuxNrAYWv9thMfdSEQvGVelAgLyedMjQkV/e8UD/la7N58dWd
+# zcNlXFbfNRe/Fhzsf4SrW1IllyFuXI2GsZyXY1KHhCnAGk8p4td4JIuDIVtq6RoB
+# XhAl0gAWMYIHQzCCBz8CAQEweDBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWlj
+# cm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJT
+# QSBUaW1lc3RhbXBpbmcgQ0EgMjAyMAITMwAAAGByBiSKSgW42QAAAAAAYDANBglg
+# hkgBZQMEAgEFAKCCBJwwEQYLKoZIhvcNAQkQAg8xAgUAMBoGCSqGSIb3DQEJAzEN
+# BgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDIxNDE5WjAvBgkq
+# hkiG9w0BCQQxIgQgExKOMQ3AabjxuN9CliUIdrivoqNfddhEBd2WVJ4voFowgbkG
+# CyqGSIb3DQEJEAIvMYGpMIGmMIGjMIGgBCA3y4y58L0ueLrSqjysZnGJR+zq52tM
+# XNNfTKV6UrYCszB8MGWkYzBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWljcm9z
+# b2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJTQSBU
+# aW1lc3RhbXBpbmcgQ0EgMjAyMAITMwAAAGByBiSKSgW42QAAAAAAYDCCA14GCyqG
+# SIb3DQEJEAISMYIDTTCCA0mhggNFMIIDQTCCAikCAQEwggEJoYHhpIHeMIHbMQsw
+# CQYDVQQGEwJVUzETMBEGA1UECBMKV2FzaGluZ3RvbjEQMA4GA1UEBxMHUmVkbW9u
+# ZDEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMSUwIwYDVQQLExxNaWNy
+# b3NvZnQgQW1lcmljYSBPcGVyYXRpb25zMScwJQYDVQQLEx5uU2hpZWxkIFRTUyBF
+# U046QTUwMC0wNUUwLUQ5NDcxNTAzBgNVBAMTLE1pY3Jvc29mdCBQdWJsaWMgUlNB
+# IFRpbWUgU3RhbXBpbmcgQXV0aG9yaXR5oiMKAQEwBwYFKw4DAhoDFQCXvzPIwr1J
+# ZPPiLWOtCVFio3VCN6BnMGWkYzBhMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWlj
+# cm9zb2Z0IENvcnBvcmF0aW9uMTIwMAYDVQQDEylNaWNyb3NvZnQgUHVibGljIFJT
+# QSBUaW1lc3RhbXBpbmcgQ0EgMjAyMDANBgkqhkiG9w0BAQsFAAIFAO7VicYwIhgP
+# MjAyNjEyMjIyMzQ0MDZaGA8yMDI2MTIyMzIzNDQwNlowdDA6BgorBgEEAYRZCgQB
+# MSwwKjAKAgUA7tWJxgIBADAHAgEAAgIEKzAHAgEAAgITETAKAgUA7tbbRgIBADA2
+# BgorBgEEAYRZCgQCMSgwJjAMBgorBgEEAYRZCgMCoAowCAIBAAIDB6EgoQowCAIB
+# AAIDAYagMA0GCSqGSIb3DQEBCwUAA4IBAQBBhvQvIkWROSqcyPJhtTKlVi8cNLEd
+# mGMyq4aFznUcxymLKNtvPwPGfEW4j8FSyR4fq8FDJnxS11P33BSI8l1M9aY/lWpE
+# hzlLmiJ2/f6NfDlcdh+BvNAwCEKP0fsjz7xV8g96FNWQ5a8NMiHvND66TeC5PDn0
+# XuyJHdTnMSCsWnlkcPU5+HTZtt1K2IeyIJ/REdACTHc7pWoATiMGBAKOKz6Y1R7z
+# NfFWy5gca3OqEeWBLCjlhdKjwpEMDNEg2ky7yEgt5tAvvNHvIr50ueQG/AVLrt80
+# yFvRRQF+oFkBQbAgPO+W1+qS5Tfmg9+UE+1OdRgYuDF2dfSEaVpjv1DIMA0GCSqG
+# SIb3DQEBAQUABIICAECi/6VeHs4IT62gGEFuZSFy1X/7zR+XB+WBPod5i9wrlVS7
+# 5nBPykSeCUXTM/DrABbkl4adl4srTfVX1mKErTv/U4ZmOXSbz/xuvwZa2M7qVLs0
+# Uz6wHtAdcMRNLO0fyM46fsRPPUM4ltw5gFD+cBmknKbE6SjN05XPDrCN1mKRl3uD
+# kbVv4d1L34u4DkQmpZbHxkn3QHHyhYC9+F19Q7EEbeKkWJgV7T3aradvgO5yJYBc
+# 9v5dz980HOmqNqjttbywShfnjptfbDX3Y4lkAYcYZ2vsXAPzs1M3R4Bd8VCMkc67
+# M6CVLdC//sK7CRu5eb9+QQIC9wJ93lZeKLEJiNTsia8RcVf1wv5QTXYcJi/LVYoZ
+# 7OfDY2N35UWxkqaPY3u+aHXehuVKetPprh3aXDyLAXU2sBGm/txYNSk3s/28gWs8
+# 6Q/i6PK29j9PHf8EC9AXf/8LWbAl6mW5utLw5Y91uDDm8Oj1t2nP3yiIxDg1s9rM
+# TbPyaWWWyh42YR7uPDfOkGKenguHCTJa5NZbuhZ/VvVXolqXIWO57gEoFb+S04e/
+# rGLt0oBNU4jqflrSuvyH0CMRZWTVLbaVvutrO/nQRKmcUcL9VLHS0o0BzitzqNSj
+# ++lzHVRidZ+uWd4V1B/HS+qwLocrwugzRaBdgjnwVq5TZqeFb/hnFAXbZumV
+# SIG # End signature block

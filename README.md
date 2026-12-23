@@ -13,7 +13,7 @@ No cloud build service, no hardcoded personal paths, and no manual `Setup.iss` e
 
 ---
 
-<img width="866" height="818" alt="Screenshot 2026-12-19 141220" src="https://github.com/user-attachments/assets/b7207c03-bdd7-4037-a682-38e968769c85" />
+<img width="886" height="1203" alt="Screenshot 2026-12-22 211630" src="https://github.com/user-attachments/assets/1574174a-70de-4faa-bf7e-212f9795fd0b" />
 
 ---
 
@@ -197,6 +197,22 @@ Commercial Authenticode certificates have gotten expensive and awkward for solo 
 ---
 
 ## Release Notes
+
+## What's New in v1.1.0
+
+### Added
+- **Optional Azure Artifact Signing** (`signtool.exe` + `Azure.CodeSigning.Dlib.dll`) wired straight into the build pipeline—disabled by default with zero hardcoded account info.
+- **Per-user config storage** saved to `%LOCALAPPDATA%\PwshHostStudio\signing-config.json` (never written into the script folder or repo).
+- **Two config modes:** enter Endpoint URI, Account Name, and Profile Name inline (auto-generates `metadata.generated.json` with an option to exclude unused Azure credential providers) or point at an existing `metadata.json`.
+- **Sequential signing and verification** for `.ps1` (UTF-8 with BOM), compiled `.EXE` (with `/d` and optional `/du`), and Inno Setup installer + uninstaller (`SignedUninstaller=yes` via `/Sazsign`).
+- **Optional in-place `.ps1` signing** (unchecked by default): signs the original script in its current folder first using a temp copy, strips any old trailing `# SIG #` block, verifies the signature and timestamp, and only then overwrites the original so it is ready to zip or publish while the EXE and installer embed/pack that signed file.
+- **Per-script `.PROJECTURI` auto-fill** for `/du` from `#PSScriptInfo` (not saved globally; manual edits stick for the currently loaded script).
+- **Tool detection & diagnostics:** auto-discovers x64 `signtool.exe` (skipping `10.0.20348`), `Azure.CodeSigning.Dlib.dll`, and Azure CLI (`az`), with manual overrides, a **Check Signing Tools** button, and a header status badge (`Signing off` / `Signing ready` / `Signing incomplete`).
+
+### Changed & Fixed
+- **Code Signing Settings layout:** pinned **Save Settings**, **Clear Saved**, and **Check Signing Tools** outside the scroll area and auto-resized the window to fit the current monitor when expanded (restores prior height/position when collapsed).
+- **Per-user installer finish page:** removed the `[Run]` post-install launch checkbox from generated `Setup.iss` files so non-elevated per-user installs don't throw errors when wrapping `requireAdministrator` apps.
+
 
 ### v1.0.0 — Initial Release
 
